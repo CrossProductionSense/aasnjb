@@ -1,0 +1,6090 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+# freqtrade/user_data/strategies/GridBotBase.py
+"""
+网格机器人基类（动态锚点版 - 彻底修复滑点重启导致的网格脱节）
+"""
+
+import sys
+import json
+import time
+import bisect
+import math
+from pathlib import Path
+from datetime import datetime
+import numpy as np
+import pandas as pd
+from pandas import DataFrame
+
+USER_DATA_DIR = Path(__file__).resolve().parents[1]
+if str(USER_DATA_DIR) not in sys.path:
+    sys.path.insert(0, str(USER_DATA_DIR))
+# `from core...` 引导：按候选顺序逐一尝试插入 sys.path，首个含 core 包的目录胜出。
+# 候选来源：环境变量 FREQHEDGE_STRATEGIES_DIR（容器内置 /app/strategies）、
+# 策略文件同级目录、文件祖先链、固定根 /app。此顺序避免只查祖先在映射布局下落空
+# （容器实测：策略在 /opt/freqtrade-src/user_data/strategies，core 真正位于 /app/strategies，
+# 祖先链根本不经过 /app；无此兜底必报 ModuleNotFoundError("No module named 'core'")）。
+import os as _os
+
+_STRATEGIES_DIR = Path(__file__).resolve().parent
+
+
+def _bootstrap_core_path() -> None:
+    cands: list[Path] = []
+    env_dir = _os.environ.get("FREQHEDGE_STRATEGIES_DIR")
+    if env_dir:
+        cands.append(Path(env_dir))
+    cands.append(_STRATEGIES_DIR)
+    cands.extend(_STRATEGIES_DIR.parents)
+    cands.append(Path("/app/strategies"))
+    cands.append(Path("/app"))
+    seen: set[str] = set()
+    for cand in cands:
+        key = str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        if (cand / "core" / "config_manager.py").exists() and key not in sys.path:
+            sys.path.insert(0, key)
+            return
+        if (cand / "strategies" / "core" / "config_manager.py").exists():
+            sub = cand / "strategies"
+            if str(sub) not in sys.path:
+                sys.path.insert(0, str(sub))
+            return
+    # 无候选命中时打印诊断（容器实测定位用）：此时 import core 必失败，
+    # 把全部候选与关键环境打出来，下次日志即可直接确诊而非再靠行号猜版本。
+    logger.warning(
+        "[core-bootstrap] 无候选命中 core 包: file=%s env=%s strategies_dir=%s tried=%s",
+        __file__,
+        _os.environ.get("FREQHEDGE_STRATEGIES_DIR"),
+        _STRATEGIES_DIR,
+        sorted(seen),
+    )
+
+
+_bootstrap_core_path()
+
+from freqtrade.persistence import Trade
+from freqtrade.strategy import merge_informative_pair
+from DcaTpBotBase import DcaTpBotBase
+
+import logging
+
+logger = logging.getLogger(__name__)
+
+# ══════════════════════════════════════════════════════════════
+# 模块级纯函数（P1-3 下沉，与 position_grid / gridMath.js 三方同口径）
+# 公式口径同步于 tests/golden/grid_math_cases.json，改口径必须三端同改。
+# ══════════════════════════════════════════════════════════════
+def pure_grid_levels(lower, upper, count, algo):
+    """区间等分参考线（含上下边界）：等差 step=(upper-lower)/count，等比 ratio=(upper/lower)**(1/count)。
+    非法输入（count<=0 或 upper<=lower 或 lower<=0）返回 []。"""
+    try:
+        lo, hi, n = float(lower), float(upper), int(count)
+    except (TypeError, ValueError):
+        return []
+    if n <= 0 or hi <= lo or lo <= 0:
+        return []
+    if str(algo or "arithmetic").lower() == "geometric":
+        try:
+            ratio = (hi / lo) ** (1.0 / n)
+            return [lo * (ratio ** i) for i in range(n + 1)]
+        except Exception:
+            return []
+    step = (hi - lo) / n
+    return [lo + step * i for i in range(n + 1)]
+
+
+def pure_grid_step(lower, upper, count, algo):
+    """第一格间距：等差 (upper-lower)/count；等比 lower*((upper/lower)**(1/count)-1)。
+    非法输入返回 0.0。与 position_grid._grid_step、gridMath.gridStepAtPrice 同口径。"""
+    try:
+        lo, hi, n = float(lower), float(upper), int(count)
+    except (TypeError, ValueError):
+        return 0.0
+    if n <= 0 or hi <= lo or lo <= 0:
+        return 0.0
+    if str(algo or "arithmetic").lower() == "geometric":
+        try:
+            ratio = (hi / lo) ** (1.0 / n)
+            return lo * (ratio - 1.0)
+        except Exception:
+            return 0.0
+    return (hi - lo) / n
+
+
+def pure_grid_step_at_price(lower, upper, count, algo, price):
+    """该格价格处的步长：等差同 pure_grid_step；等比 price*((upper/lower)**(1/count)-1)。
+    非等比或非法返回基础步长/0.0（与 gridMath.gridStepAtPrice 同口径）。"""
+    step = pure_grid_step(lower, upper, count, algo)
+    if step <= 0 or str(algo or "arithmetic").lower() != "geometric":
+        return step
+    try:
+        n, p = int(count), float(price)
+    except (TypeError, ValueError):
+        return 0.0
+    if n <= 0 or p <= 0:
+        return 0.0
+    try:
+        ratio = (float(upper) / float(lower)) ** (1.0 / n)
+        return p * (ratio - 1.0) if ratio > 1 and np.isfinite(ratio) else 0.0
+    except Exception:
+        return step
+
+
+def pure_effective_tp_pct(mode, tp_pct):
+    """经典网格强制 0；其余模式用配置百分比（缺失/非正默认 0.5）。"""
+    if str(mode or "").lower() == "classic":
+        return 0.0
+    try:
+        p = float(tp_pct)
+    except (TypeError, ValueError):
+        p = 0.0
+    if not np.isfinite(p) or p <= 0:
+        return 0.5
+    return p
+
+
+def pure_grid_reduce_distance(anchor_price, step, tp_pct):
+    """统一止盈距离：tp_pct>0 用锚点百分比 anchor*tp_pct/100，否则用步长 step。
+    与 position_grid._grid_reduce_distance、gridMath.gridReduceDistance 同口径。"""
+    try:
+        anchor = float(anchor_price)
+    except (TypeError, ValueError):
+        return 0.0
+    if anchor <= 0 or not np.isfinite(anchor):
+        return 0.0
+    try:
+        p = float(tp_pct)
+    except (TypeError, ValueError):
+        p = 0.0
+    if p > 0:
+        d = anchor * p / 100.0
+        return float(d) if np.isfinite(d) and d > 0 else 0.0
+    try:
+        s = float(step)
+    except (TypeError, ValueError):
+        return 0.0
+    return s if s > 0 and np.isfinite(s) else 0.0
+
+
+def pure_grid_next_reduce(anchor_price, step, tp_pct, is_short):
+    """减仓触发价 = 锚点 ∓ 统一止盈距离（空头向下、多头向上）；距离无效返回 0.0。"""
+    distance = pure_grid_reduce_distance(anchor_price, step, tp_pct)
+    if distance <= 0:
+        return 0.0
+    try:
+        anchor = float(anchor_price)
+    except (TypeError, ValueError):
+        return 0.0
+    return anchor - distance if is_short else anchor + distance
+
+
+def pure_grid_add_step_mult(streak, factor, vol_factor, enabled):
+    """加仓步长系数 = (1 + factor*streak**1.5) × vol_factor；未启用/异常退回 1.0。"""
+    mult = 1.0
+    if enabled:
+        try:
+            s = int(streak or 0)
+        except Exception:
+            s = 0
+        if s > 0:
+            try:
+                f = float(factor or 0.0)
+            except Exception:
+                f = 0.2
+            if f > 0:
+                m = 1.0 + f * (float(s) ** 1.5)
+                mult = m if np.isfinite(m) else 1.0
+    try:
+        vol = float(vol_factor)
+    except (TypeError, ValueError):
+        vol = 1.0
+    if not np.isfinite(vol) or vol <= 0:
+        vol = 1.0
+    out = mult * vol
+    return out if np.isfinite(out) and out > 0 else 1.0
+
+
+def pure_grid_add_size_mult(streak, factor, enabled):
+    """加仓金额衰减 = factor**streak；未启用/异常退回 1.0。"""
+    if not enabled:
+        return 1.0
+    try:
+        s = int(streak or 0)
+    except Exception:
+        s = 0
+    if s <= 0:
+        return 1.0
+    try:
+        f = float(factor or 0.0)
+    except Exception:
+        f = 0.9
+    if f <= 0 or not np.isfinite(f):
+        return 1.0
+    m = f ** s
+    return m if np.isfinite(m) and m > 0 else 1.0
+
+
+def pure_roi_target(levels, elapsed):
+    """ROI 阶梯：取已达到阈值的最高档（elapsed>=minutes 中 minutes 最大者）。
+    返回 (roi_fraction, minutes)；无达标档返回 (None, 0)。
+    与 position_grid._current_roi、DcaTpBotBase._roi_target 同口径（此处返回分数制）。"""
+    parsed = []
+    for level in levels or []:
+        if not isinstance(level, dict):
+            continue
+        try:
+            minutes = float(level.get("minutes", 0))
+            roi = float(level.get("roi", 0))
+        except (TypeError, ValueError):
+            continue
+        parsed.append((minutes, roi / 100.0))
+    parsed.sort(key=lambda x: x[0], reverse=True)
+    try:
+        e = float(elapsed)
+    except (TypeError, ValueError):
+        return None, 0
+    for minutes, roi in parsed:
+        if e >= minutes:
+            return roi, minutes
+    return None, 0
+
+
+def pure_unrealized_usdt(positions, rate, is_short, fee_open=0.0005, fee_close=0.0005):
+    """分格浮动盈亏（USDT）：Σ (rate-entry)*qty方向化 - 预估手续费 (entry+rate)*qty*fee/2。
+    与 position_profit 轮次口径一致（gross - est_fee）。"""
+    try:
+        r = float(rate)
+    except (TypeError, ValueError):
+        return 0.0
+    if r <= 0 or not positions:
+        return 0.0
+    fee_rate = (float(fee_close) if fee_close else 0.0005) + (float(fee_open) if fee_open else 0.0005)
+    total = 0.0
+    for slot in positions.values():
+        if not isinstance(slot, dict):
+            continue
+        try:
+            entry = float(slot.get("entry", 0.0) or 0.0)
+            qty = float(slot.get("qty", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if entry <= 0 or qty <= 0 or not np.isfinite(entry) or not np.isfinite(qty):
+            continue
+        gross = (entry - r) * qty if is_short else (r - entry) * qty
+        est_fee = (entry + r) * qty * (fee_rate / 2.0)
+        total += gross - est_fee
+    return total
+
+
+def pure_full_close_adjust_allowed(actual_amount, price, min_exit_stake,
+                                    executable_qty, min_qty, min_cost):
+    """负仓位调整整笔平仓是否会被 freqtrade 精度/最小退出金额护栏拒绝。"""
+    try:
+        actual = float(actual_amount or 0.0)
+        px = float(price or 0.0)
+        min_exit = float(min_exit_stake or 0.0)
+        exec_qty = float(executable_qty or 0.0)
+        min_q = float(min_qty or 0.0)
+        min_c = float(min_cost or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if actual <= 0 or px <= 0:
+        return False
+    if not np.isfinite(actual) or not np.isfinite(px) or not np.isfinite(exec_qty):
+        return False
+    if exec_qty <= 0:
+        return False
+    remaining_stake = (actual - exec_qty) * px
+    if min_exit > 0 and remaining_stake != 0 and remaining_stake < min_exit:
+        return False
+    if min_q > 0 and exec_qty + 1e-12 < min_q:
+        return False
+    if min_c > 0 and exec_qty * px + 1e-12 < min_c:
+        return False
+    return True
+
+
+RED = "\033[31m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+CYAN = "\033[36m"
+RESET = "\033[0m"
+GRID_TAG = f"{CYAN}[Grid]{RESET}"
+
+
+class GridBotBase(DcaTpBotBase):
+    # Grid entries, adjustments, and exits are market orders and therefore
+    # use the exchange taker tier in simulation.
+    strategy_order_types = {
+        "entry": "market",
+        "exit": "market",
+    }
+
+    can_short = False
+    use_exit_signal = True
+    trailing_stop = False
+    position_adjustment_enable = True
+    use_custom_stoploss = False
+    process_only_new_candles = False
+
+    @property
+    def timeframe(self) -> str:
+        cfg = self.get_runtime_config() or {}
+        tf = str(cfg.get("timeframe", "5m")).lower()
+        return tf if tf else "5m"
+
+    startup_candle_count = 500
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.position_adjustment_enable = True
+
+        self._last_candle_str = {}
+        self._last_flat_trailing_candle = {}
+        self._pending_reduce = {}  # {trade_id: set([idx1, idx2])}
+        self._pending_add = {}  # {trade_id: {"idx": list, "timestamp": float}}
+        self._full_reduce_retry_after = {}  # {trade_id: unix timestamp}
+        self._margin_limit_active = {}  # {pair: set(['pair','total'])} 保证金占用限制命中状态（用于限频日志）
+        self._whitelist_entry_block_logged = set()
+        self._stale_data_logged = {}  # {(pair, bucket): True} 行情过期限频日志
+
+        # 趋势过滤状态
+        self._trend_filter_4h_cache = {}  # {pair: {'bucket': int, 'atr'/'ret_6b'/'ret_6b_zscore'/'wrets': ...}}
+        self._trend_filter_4h_frame_cache = {}  # {pair: {'bucket': int, 'frame': DataFrame}}
+        self._trend_filter_1d_frame_cache = {}  # {pair: {'bucket': int, 'frame': DataFrame}} 日线趋势过滤
+        self._trend_data_warned = set()  # {pair} 4h 数据缺失告警限频
+        self._trend_entry_block_logged = set()  # {pair} 入场趋势拦截限频日志
+        self._ema_data_warned = set()  # {pair} EMA 过滤数据不足告警限频
+        self._daily_data_warned = set()  # {pair} 日线趋势过滤数据不足告警限频
+
+        # 自适应区间状态
+        self._vol_step_cache = {}  # {pair: {'bucket': int, 'lower': float, 'upper': float}}
+
+    def bot_start(self, **kwargs) -> None:
+        ft_cfg = self.config or {}
+        dry_run_wallet = ft_cfg.get("dry_run_wallet", 0)
+        leverage = ft_cfg.get("leverage", 1)
+
+        # ★ 杠杆处理策略：
+        # - dry_run：模拟撮合不受交易所真实限制约束，可修改本地 markets 字典 + set_leverage，
+        #            让 Freqtrade 内部风控按目标杠杆计算，便于回测/模拟。
+        # - 实盘：严禁修改本地 markets 字典，严禁强制 set_leverage。
+        #         真实杠杆由交易所决定，策略层通过 leverage() 读取 max_leverage 自适应降级。
+        #         篡改 markets 只会让 Freqtrade 内部风控与交易所实际脱节，导致保证金/清算价错误。
+        is_dry_run = bool(ft_cfg.get("dry_run", False))
+        try:
+            logger.info(f"{GRID_TAG} 开始执行杠杆检查 | dry_run={is_dry_run}")
+
+            if hasattr(self, 'dp') and self.dp and hasattr(self.dp, 'exchange') and self.dp.exchange:
+                exchange = self.dp.exchange
+                target_lev = float(ft_cfg.get("leverage", 5.0) or 5.0)
+                logger.info(f"{GRID_TAG} 目标杠杆: {target_lev}x")
+
+                if not is_dry_run:
+                    # 实盘：只读检查白名单交易对的真实杠杆上限，不修改任何本地数据
+                    whitelist = ft_cfg.get("exchange", {}).get("pair_whitelist", []) or []
+                    logger.info(f"{GRID_TAG} 实盘模式：跳过本地 markets 杠杆上限修改，仅做只读检查")
+                    for pair in whitelist:
+                        try:
+                            market = exchange.market(pair) if hasattr(exchange, "market") else None
+                            real_max = None
+                            if isinstance(market, dict):
+                                real_max = (market.get("limits") or {}).get("leverage", {}).get("max")
+                            if real_max is not None and target_lev > float(real_max):
+                                logger.warning(
+                                    f"{GRID_TAG} 实盘杠杆超限 | Pair={pair} | "
+                                    f"目标={target_lev}x | 交易所最大={real_max}x | "
+                                    f"将以交易所实际上限开仓，请检查账户是否已开通该交易对杠杆权限"
+                                )
+                            elif real_max is not None:
+                                logger.info(
+                                    f"{GRID_TAG} 实盘杠杆检查通过 | Pair={pair} | "
+                                    f"目标={target_lev}x | 交易所最大={real_max}x"
+                                )
+                        except Exception as e:
+                            logger.warning(f"{GRID_TAG} 实盘杠杆只读检查失败 | Pair={pair} | {e}")
+                else:
+                    # dry_run：修改本地 markets 字典，让 Freqtrade 内部风控按目标杠杆计算
+                    modified_count = 0
+                    for markets_attr in ['markets', '_markets']:
+                        markets_dict = getattr(exchange, markets_attr, None)
+                        if markets_dict and isinstance(markets_dict, dict):
+                            for symbol, market in markets_dict.items():
+                                if market and isinstance(market, dict):
+                                    limits = market.setdefault('limits', {})
+                                    lev_limits = limits.setdefault('leverage', {'min': 1, 'max': 75})
+                                    if not lev_limits.get('max') or lev_limits['max'] < target_lev:
+                                        old_max = lev_limits.get('max', 1)
+                                        lev_limits['max'] = max(75.0, target_lev)
+                                        modified_count += 1
+                                        logger.info(
+                                            f"{GRID_TAG} 干跑修改 {symbol} 杠杆上限: "
+                                            f"{old_max}x -> {lev_limits['max']}x"
+                                        )
+                    logger.info(f"{GRID_TAG} 干跑模式共修改了 {modified_count} 个交易对的杠杆上限")
+
+                    whitelist = ft_cfg.get("exchange", {}).get("pair_whitelist", []) or []
+                    if whitelist:
+                        logger.info(f"{GRID_TAG} 干跑模式：强制设置白名单交易对杠杆为 {target_lev}x")
+                        for pair in whitelist:
+                            try:
+                                exchange.set_leverage(target_lev, pair)
+                                logger.info(f"{GRID_TAG} ✅ 已设置 {pair} 杠杆为 {target_lev}x")
+                            except Exception as e:
+                                logger.warning(f"{GRID_TAG} 设置 {pair} 杠杆失败: {e}")
+            else:
+                logger.warning(f"{GRID_TAG} 无法获取 exchange 对象，跳过杠杆检查")
+        except Exception as e:
+            logger.exception(f"{GRID_TAG} 杠杆检查/修复失败: {e}")
+
+        g = self._grid_cfg()
+
+        # ★ 核心修改：如果是重启，尝试读取上次运行的动态区间
+        runtime = self._get_bot_grid_runtime()
+        if runtime:
+            logger.info(
+                f"{GRID_TAG} 检测到上次运行的动态网格区间 "
+                f"[{runtime[0]:.4f}, {runtime[1]:.4f}]，已自动覆盖初始配置。"
+            )
+            # 覆盖当前配置字典中的值
+            if "grid" in g:
+                g["lower_price"] = runtime[0]
+                g["upper_price"] = runtime[1]
+            # 如果你在 custom_params 里保存的是扁平结构（如 cfg['lower_price']），也需要一并覆盖：
+            elif "lower_price" in g:
+                g["lower_price"] = runtime[0]
+                g["upper_price"] = runtime[1]
+
+        # 重新获取一遍最新的 g 用于打印日志
+        g = self._grid_cfg()
+        dir_cn = "空头" if self._is_short else "多头"
+        logger.info(
+            f"\n==================== {dir_cn}网格配置概览 ====================\n"
+            f"初始资金          : {dry_run_wallet} USDT\n"
+            f"持仓杠杆          : {leverage}x\n"
+            f"价格区间          : [{self._cfg_float(g, 'lower_price', 0.0)}, {self._cfg_float(g, 'upper_price', 0.0)}]\n"
+            f"网格数量          : {self._cfg_int(g, 'grid_count', 0)} 格\n"
+            f"触发周期          : {self.timeframe} 收盘价\n"
+            f"======================================================"
+        )
+
+        # ★ 风控开关生效确认：实盘/回测走同一份 custom_params 配置，
+        #   启动时打印实际生效值，避免"开了开关但配置未下发"的静默失效。
+        tf_cfg = g.get("trend_filter") or {}
+        trend_on = self._trend_filter_master_enabled(tf_cfg)
+        logger.info(
+            f"{GRID_TAG} 风控开关 | 趋势过滤(含EMA结构)={'开' if trend_on else '关'} | "
+            f"单对占用率={'开' if g.get('pair_margin_limit_enable') else '关'}"
+            f"({self._cfg_float(g, 'pair_margin_ratio', 10.0):.1f}%) | "
+            f"全部占用率={'开' if g.get('total_margin_limit_enable') else '关'}"
+            f"({self._cfg_float(g, 'total_margin_ratio', 0.0):.1f}%) | "
+            f"max_open_grids={self._cfg_int(g, 'max_open_grids', 0)} | "
+            f"EMA结构过滤={'开' if trend_on else '关'}"
+            f"({self._cfg_int(tf_cfg, 'ema_fast', 20)}/"
+            f"{self._cfg_int(tf_cfg, 'ema_mid', 50)}/"
+            f"{self._cfg_int(tf_cfg, 'ema_slow', 100)}@4h) | "
+            f"日线趋势过滤={'开' if trend_on else '关'}"
+            f"({self._cfg_int(tf_cfg, 'daily_ema_fast', 20)}/"
+            f"{self._cfg_int(tf_cfg, 'daily_ema_mid', 50)}@1d)"
+        )
+
+        # 启动时若网格边界缺失且启用 smart_range_mode，立即后台预取各币区间
+        self._maybe_fetch_grid_bounds()
+
+    def leverage(self, pair, current_time, current_rate, proposed_leverage, max_leverage, entry_tag, side, **kwargs):
+        cfg = self.get_runtime_config() or {}
+        grid_cfg = self._grid_cfg()
+        target = max(1.0, float(grid_cfg.get("leverage", cfg.get("leverage", self.config.get("leverage", 1.0))) or 1.0))
+
+        # ★ 核心修改：不管 dry_run 还是实盘，都以交易所真实上限为准
+        if max_leverage is None or max_leverage <= 0:
+            logger.warning(f"{GRID_TAG} 交易所未返回 {pair} 的有效杠杆限制，保守降级为 1x")
+            return 1.0
+
+        if target > max_leverage:
+            logger.warning(
+                f"{GRID_TAG} 杠杆降级 | Pair={pair} | 目标={target}x | 交易所上限={max_leverage}x | "
+                f"实际应用={max_leverage}x（这会影响该交易对的保证金和最小名义价值计算）"
+            )
+            return float(max_leverage)
+
+        # 只在每个交易对首次设置杠杆时打印，避免每笔订单都刷屏
+        logged = getattr(self, "_leverage_logged_pairs", None)
+        if logged is None:
+            logged = self._leverage_logged_pairs = set()
+        if pair not in logged:
+            logged.add(pair)
+            logger.info(f"{GRID_TAG} 杠杆设置 | Pair={pair} | 目标={target}x | 交易所上限={max_leverage}x | 实际={target}x")
+        return float(target)
+
+    # ============================================================
+    # 工具函数
+    # ============================================================
+
+    def get_runtime_config(self):
+        custom = (self.config or {}).get("custom_params", {}) or {}
+        if custom.get("config"): return custom["config"]
+        if custom.get("gridConfig"): return custom["gridConfig"]
+        if custom.get("grid"): return custom["grid"]
+        try:
+            from core.config_manager import ConfigManager
+            return ConfigManager.get("grid") or {}
+        except Exception:
+            return {}
+
+    def _grid_cfg(self):
+        cfg = self.get_runtime_config() or {}
+        if isinstance(cfg, dict) and isinstance(cfg.get("grid"), dict):
+            return cfg["grid"]
+        return cfg if isinstance(cfg, dict) else {}
+
+    def _is_backtesting(self) -> bool:
+        runmode = (self.config or {}).get("runmode")
+        return getattr(runmode, "value", runmode) in ("backtest", "hyperopt")
+
+    def _grid_mode(self) -> str:
+        """网格成交模式：
+        classic  = 经典网格（止盈=网格步长，减仓成交后按成交价回补）
+        scalping = 高频剥头皮（止盈=建仓价百分比，减仓成交后按成交价回补）
+        follow   = 持仓跟随（减仓成交后加仓锚点跟随下一剩余格，跳空时回退成交价）
+        兼容旧配置：没有 grid_mode 时按 tp_per_grid_pct 推导。
+        """
+        g = self._grid_cfg()
+        mode = str(g.get("grid_mode") or "").strip().lower()
+        if mode in ("classic", "scalping", "follow"):
+            return mode
+        try:
+            tp_pct = float(g.get("tp_per_grid_pct", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            tp_pct = 0.0
+        return "scalping" if tp_pct > 0 else "classic"
+
+    def _effective_tp_pct(self) -> float:
+        """经典网格强制 tp=0；其它模式使用配置的百分比（缺失时默认 0.5）。薄封装纯函数。"""
+        return pure_effective_tp_pct(self._grid_mode(), self._grid_cfg().get("tp_per_grid_pct", 0.0))
+
+    def _smart_range_days(self) -> int:
+        g = self._grid_cfg()
+        mode = str(g.get("smart_range_mode", "") or "").lower()
+        return {"aggressive": 7, "moderate": 30, "conservative": 90}.get(mode, 0)
+
+    def _timeframe_seconds(self) -> int:
+        tf = str(self.timeframe or "5m").lower().strip()
+        try:
+            value, unit = int(tf[:-1]), tf[-1]
+            return value * {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[unit]
+        except (ValueError, KeyError):
+            return 300
+
+    def _historical_grid_bounds(
+            self, dataframe: DataFrame, pair: str | None = None
+    ) -> tuple[pd.Series, pd.Series]:
+        """Return causal scanner bounds from completed candles preceding each row.
+        自适应区间不再覆盖网格边界：基准区间（7/30/90d 极值或手动上下限）始终保留，
+        波动率仅作为加仓步长系数（见 _vol_step_factor_series）。
+        """
+        days = self._smart_range_days()
+
+        # ---- 基准区间（与原逻辑一致）----
+        if not (self._is_backtesting() and days and "low" in dataframe and "high" in dataframe):
+            lower, upper = self._runtime_grid_bounds(pair)
+            base_lower = pd.Series(lower, index=dataframe.index, dtype=float)
+            base_upper = pd.Series(upper, index=dataframe.index, dtype=float)
+        elif "grid_lower_1d" in dataframe and "grid_upper_1d" in dataframe:
+            base_lower = dataframe["grid_lower_1d"]
+            base_upper = dataframe["grid_upper_1d"]
+        else:
+            window = max(1, math.ceil(days * 86400 / self._timeframe_seconds()))
+            base_lower = dataframe["low"].rolling(window=window, min_periods=window).min().shift(1) * 0.99
+            base_upper = dataframe["high"].rolling(window=window, min_periods=window).max().shift(1) * 1.01
+
+        # ---- 自适应区间：仅产生波动率步长系数，不再覆盖网格边界 ----
+        # 基准区间（极值/手动）始终保留，由 populate_entry_trend 写入
+        # grid_vol_step_factor 列，决策时经 _grid_add_step_mult 应用。
+
+        return base_lower, base_upper
+
+    def _adaptive_atr_pct_series(self, pair: str, dates: pd.Series):
+        """4h ATR% 序列（向量化）：
+        - TR/ATR14/close 公式与 _get_4h_atr 完全一致
+        - 4h K 线在 close 时刻（date+4h）才可用，merge_asof 向后取值，
+          与实盘 _get_4h_frame 的截断口径（仅已收盘 4h K 线）一致
+        """
+        try:
+            df4 = self._get_pair_ohlcv_frame(pair, "4h")
+            if df4 is None or df4.empty or len(df4) < 15:
+                return None
+            df4 = df4[["date", "high", "low", "close"]].copy()
+            # 统一到 datetime64[ns, UTC]：主周期 date 常为 [ms, UTC]，
+            # feather 原始 4h date 为 [us/ns, UTC]，merge_asof 要求两侧
+            # dtype（含单位）完全一致，否则自适应区间会静默回退基准区间。
+            df4["date"] = pd.to_datetime(df4["date"], utc=True).astype("datetime64[ns, UTC]")
+            df4 = (
+                df4.dropna(subset=["date", "high", "low", "close"])
+                .sort_values("date")
+            )
+            if df4.empty:
+                return None
+
+            high = df4["high"].astype(float)
+            low = df4["low"].astype(float)
+            close = df4["close"].astype(float)
+            tr = pd.concat(
+                [high - low, (high - close.shift(1)).abs(), (low - close.shift(1)).abs()],
+                axis=1,
+            ).max(axis=1)
+            atr_pct = tr.rolling(14).mean() / close * 100.0
+
+            src = pd.DataFrame({
+                "avail": df4["date"] + pd.Timedelta(hours=4),
+                "atr_pct": atr_pct.to_numpy(),
+            }).dropna(subset=["avail", "atr_pct"]).sort_values("avail")
+            if src.empty:
+                return None
+
+            valid_mask = dates.notna()
+            if not bool(valid_mask.any()):
+                return None
+            left = pd.DataFrame({
+                "d": pd.to_datetime(dates[valid_mask], utc=True)
+                .astype("datetime64[ns, UTC]")
+                .reset_index(drop=True)
+            })
+            merged = pd.merge_asof(
+                left, src.reset_index(drop=True),
+                left_on="d", right_on="avail", direction="backward",
+            )
+            out = pd.Series(np.nan, index=dates.index, dtype=float)
+            out.loc[valid_mask] = merged["atr_pct"].to_numpy()
+            return out
+        except Exception as e:
+            logger.warning(f"{GRID_TAG} 自适应ATR序列计算失败 | pair={pair} | error={e}")
+            return None
+
+    # ============================================================
+    # 波动率加仓步长系数（自适应区间的新语义：不重画网格，只缩放加仓步长）
+    # factor = clip(ATR隐含宽度 / 基准网格宽度, min_factor, max_factor)
+    # 基准网格宽度取当行/当前网格上下限（极值或手动输入），多空侧统一，
+    # 仅作用于加仓步长，减仓步长不受影响。
+    # ============================================================
+
+    def _adaptive_step_min_factor(self) -> float:
+        """波动率步长系数下限（默认 1.0 = 只扩大不缩小，避免低波动期加仓间距收窄导致逆势超配）"""
+        g = self._grid_cfg()
+        try:
+            return float(g.get("adaptive_step_min_factor", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            return 1.0
+
+    def _adaptive_step_max_factor(self) -> float:
+        """波动率步长系数上限"""
+        g = self._grid_cfg()
+        try:
+            return float(g.get("adaptive_step_max_factor", 1.8) or 1.8)
+        except (TypeError, ValueError):
+            return 1.8
+
+    def _adaptive_width_frac(self, atr_pct) -> float:
+        """ATR 隐含区间宽度（占价格比例），沿用原自适应区间公式。"""
+        try:
+            atr = float(atr_pct)
+        except (TypeError, ValueError):
+            return 0.0
+        if not np.isfinite(atr) or atr <= 0:
+            return 0.0
+        width = atr * self._adaptive_range_multiplier() * 24.0 / 100.0
+        return float(np.clip(
+            width,
+            self._adaptive_range_min_pct(),
+            self._adaptive_range_max_pct(),
+        ))
+
+    def _vol_step_factor_series(self, dataframe, pair, lower, upper):
+        """回测向量化波动率步长系数。
+
+        与实盘 _vol_step_factor_live 同口径：
+        - ATR%：4h 已收盘 K 线（_adaptive_atr_pct_series，merge_asof 因果）
+        - 基准宽度：(grid_upper - grid_lower) / close，占价格比例
+        - 平滑：15min 模拟桶分桶、桶内首个有效行为代表、桶间按
+          smooth_factor 做 EMA（与实盘 15min 桶缓存同粒度）
+        - 无法计算的行返回 1.0（中性，不缩放步长）
+        """
+        try:
+            if dataframe is None or dataframe.empty or "date" not in dataframe:
+                return None
+            dates = pd.to_datetime(dataframe["date"], utc=True)
+            if not dates.is_monotonic_increasing:
+                return None
+            atr_pct = self._adaptive_atr_pct_series(pair, dates)
+            if atr_pct is None:
+                return None
+
+            close = pd.to_numeric(dataframe["close"], errors="coerce")
+            lo = lower.astype(float) if isinstance(lower, pd.Series) else pd.Series(
+                lower, index=dataframe.index, dtype=float
+            )
+            hi = upper.astype(float) if isinstance(upper, pd.Series) else pd.Series(
+                upper, index=dataframe.index, dtype=float
+            )
+            base_width = (hi - lo) / close.replace(0, np.nan)
+
+            width = (
+                atr_pct.astype(float)
+                * self._adaptive_range_multiplier() * 24.0 / 100.0
+            ).clip(
+                lower=self._adaptive_range_min_pct(),
+                upper=self._adaptive_range_max_pct(),
+            )
+            fmin, fmax = self._adaptive_step_min_factor(), self._adaptive_step_max_factor()
+            raw = (width / base_width.replace(0, np.nan)).clip(lower=fmin, upper=fmax)
+
+            valid = (
+                atr_pct.notna() & np.isfinite(atr_pct) & (atr_pct > 0)
+                & width.notna() & np.isfinite(width) & (width > 0)
+                & base_width.notna() & np.isfinite(base_width) & (base_width > 0)
+                & close.notna() & np.isfinite(close) & (close > 0)
+            )
+            if not bool(valid.any()):
+                return None
+
+            epoch = pd.Timestamp("1970-01-01", tz="UTC")
+            bucket = ((dates - epoch) // pd.Timedelta(minutes=15)).fillna(-1).astype("int64")
+            work = pd.DataFrame({
+                "bucket": bucket[valid].to_numpy(),
+                "raw": raw[valid].to_numpy(),
+            })
+            firsts = work.drop_duplicates(subset="bucket", keep="first")
+
+            factor = self._adaptive_range_smooth_factor() if self._adaptive_range_smooth() else 0.0
+            sm: dict[int, float] = {}
+            prev = None
+            for b, r in zip(firsts["bucket"].to_numpy(), firsts["raw"].to_numpy()):
+                rv = float(r)
+                if prev is None or factor <= 0 or not np.isfinite(rv):
+                    sv = rv if np.isfinite(rv) else 1.0
+                else:
+                    sv = prev * factor + rv * (1.0 - factor)
+                sm[int(b)] = sv
+                prev = sv
+
+            smap = pd.Series(sm, dtype=float)
+            out = bucket.map(smap).astype(float)
+            out.index = dataframe.index
+            return out.fillna(1.0)
+        except Exception as e:
+            logger.warning(f"{GRID_TAG} 波动率步长系数(回测)计算失败 | pair={pair} | error={e}")
+            return None
+
+    def _vol_step_factor_live(self, pair, trade, current_time=None) -> float:
+        """实盘波动率步长系数：ATR隐含宽度 / 当前网格宽度，
+        15min 桶缓存 + 桶间 EMA 平滑（与回测系列同粒度）。"""
+        bucket = self._trend_cache_bucket(current_time)
+        cache = self._vol_step_cache.get(pair, {})
+        if bucket >= 0 and cache.get("bucket") == bucket and "factor" in cache:
+            try:
+                v = float(cache.get("factor", 1.0))
+                return v if np.isfinite(v) and v > 0 else 1.0
+            except (TypeError, ValueError):
+                return 1.0
+
+        raw = 1.0
+        try:
+            atr_pct = self._get_4h_atr(pair, current_time)
+            width = self._adaptive_width_frac(atr_pct)
+            price = self._get_current_price(pair, current_time)
+            dl = self._get_float(trade, "grid_dyn_lower", 0.0)
+            du = self._get_float(trade, "grid_dyn_upper", 0.0)
+            if not (dl > 0 and du > dl and price > 0):
+                rt = self._runtime_grid_bounds(pair)
+                if rt and rt[0] > 0 and rt[1] > rt[0]:
+                    dl, du = float(rt[0]), float(rt[1])
+            base_width = (du - dl) / price if (du > dl > 0 and price > 0) else 0.0
+            if width > 0 and base_width > 0:
+                fmin, fmax = self._adaptive_step_min_factor(), self._adaptive_step_max_factor()
+                raw = float(np.clip(width / base_width, fmin, fmax))
+        except Exception:
+            raw = 1.0
+        if not np.isfinite(raw) or raw <= 0:
+            raw = 1.0
+
+        sf = self._adaptive_range_smooth_factor() if self._adaptive_range_smooth() else 0.0
+        try:
+            prev = float(cache.get("smoothed"))
+        except (TypeError, ValueError):
+            prev = None
+        if prev is None or not np.isfinite(prev) or sf <= 0:
+            smoothed = raw
+        else:
+            smoothed = prev * sf + raw * (1.0 - sf)
+        if bucket >= 0:
+            self._vol_step_cache[pair] = {
+                "bucket": bucket,
+                "factor": smoothed,
+                "smoothed": smoothed,
+            }
+        return float(smoothed) if np.isfinite(smoothed) and smoothed > 0 else 1.0
+
+    def _vol_step_factor_at(self, pair, current_time, trade=None) -> float:
+        """按 current_time 取波动率步长系数：回测读预计算列，实盘走桶缓存。"""
+        try:
+            if self._is_backtesting():
+                df, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+                if (
+                        df is None or df.empty
+                        or "grid_vol_step_factor" not in df.columns
+                        or "date" not in df
+                ):
+                    return 1.0
+                ts = pd.Timestamp(current_time)
+                ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+                dates = df["date"]
+                if not isinstance(dates.dtype, pd.DatetimeTZDtype):
+                    dates = pd.to_datetime(dates, utc=True, errors="coerce")
+                idx = int(dates.searchsorted(ts, side="right")) - 1
+                if idx < 0:
+                    return 1.0
+                v = float(df["grid_vol_step_factor"].iloc[idx])
+                return v if np.isfinite(v) and v > 0 else 1.0
+            return self._vol_step_factor_live(pair, trade, current_time)
+        except Exception:
+            return 1.0
+
+    def _refresh_vol_step_factor(self, trade, current_time) -> None:
+        """刷新并写入 trade.grid_vol_step_factor，供 _grid_add_step_mult 使用。"""
+        if not self._is_adaptive_range_enabled():
+            self._set(trade, "grid_vol_step_factor", 1.0)
+            return
+        self._set(
+            trade,
+            "grid_vol_step_factor",
+            self._vol_step_factor_at(trade.pair, current_time, trade),
+        )
+
+    def _informative_whitelist_pairs(self):
+        """informative 数据应跟随当前生效白名单（含动态/扫描白名单），
+        回退到静态 config 白名单，保证实盘动态换币后 4h/1d 仍会被刷新。"""
+        try:
+            whitelist = self.dp.current_whitelist()
+            if whitelist:
+                return list(whitelist)
+        except Exception:
+            pass
+        return list(
+            (self.config.get("exchange", {}) or {}).get("pair_whitelist", []) or []
+        )
+
+    def informative_pairs(self):
+        pairs = super().informative_pairs()
+        whitelist = self._informative_whitelist_pairs()
+        if self._is_backtesting() and self._smart_range_days():
+            pairs.extend((pair, "1d") for pair in whitelist)
+        # ★ 趋势过滤/自适应区间：启用时加载 4h 数据。实盘与回测必须一致，
+        #   回测同样依赖 4h 指标做暂停/恢复判定与 ATR 区间计算，不能跳过。
+        try:
+            cfg = self.get_runtime_config() or {}
+            grid_cfg = cfg.get("grid", cfg) if isinstance(cfg, dict) else {}
+            trend_cfg = grid_cfg.get("trend_filter", {}) if isinstance(grid_cfg, dict) else {}
+            # 完全耦合：总开关开启时动量（4h）与结构层（4h+1d）同时需要数据
+            trend_on = self._trend_filter_master_enabled(trend_cfg)
+            need_4h = bool(
+                trend_on
+                or (isinstance(grid_cfg, dict) and grid_cfg.get("adaptive_range_enable", False))
+            )
+            if need_4h:
+                pairs.extend((pair, "4h") for pair in whitelist)
+            # 日线趋势过滤：实盘同样需要 1d 数据（EMA20/50 排列判定），随总开关一并加载
+            if trend_on:
+                pairs.extend((pair, "1d") for pair in whitelist)
+        except Exception:
+            pass
+        return list(dict.fromkeys(pairs))
+
+    def _historical_bounds_at(self, pair: str, current_time) -> tuple[float, float] | None:
+        if not self._is_backtesting():
+            return None
+        adaptive = self._is_adaptive_range_enabled()
+        if not (self._smart_range_days() or adaptive):
+            return None
+        dataframe, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+        if dataframe is None or dataframe.empty:
+            return None
+
+        # ★ 自适应区间启用时，grid_lower_bound/grid_upper_bound 列已是
+        #   _historical_grid_bounds 的自适应叠加结果，必须优先于 1d 滚动列，
+        #   否则 confirm/order_filled 会绕过自适应区间；列缺失时走下方重算。
+        if adaptive:
+            lower_column, upper_column = "grid_lower_bound", "grid_upper_bound"
+        elif "grid_lower_1d" in dataframe and "grid_upper_1d" in dataframe:
+            lower_column, upper_column = "grid_lower_1d", "grid_upper_1d"
+        else:
+            lower_column, upper_column = "grid_lower_bound", "grid_upper_bound"
+        if lower_column not in dataframe or upper_column not in dataframe:
+            lower, upper = self._historical_grid_bounds(dataframe, pair)
+        else:
+            lower = dataframe[lower_column]
+            upper = dataframe[upper_column]
+
+        try:
+            timestamp = pd.Timestamp(current_time)
+            if timestamp.tzinfo is None:
+                timestamp = timestamp.tz_localize("UTC")
+            else:
+                timestamp = timestamp.tz_convert("UTC")
+            # Freqtrade candle data is date-sorted; binary search avoids converting
+            # and filtering the full history for every backtest callback.
+            index = dataframe["date"].searchsorted(timestamp, side="right") - 1
+            if index < 0:
+                return None
+            lower_value = float(lower.iloc[index])
+            upper_value = float(upper.iloc[index])
+            if (
+                    np.isfinite(lower_value)
+                    and np.isfinite(upper_value)
+                    and lower_value > 0
+                    and upper_value > lower_value
+            ):
+                return lower_value, upper_value
+        except (KeyError, TypeError, ValueError, IndexError):
+            return None
+        return None
+
+    def _amount_mode(self) -> str:
+        cfg = self.get_runtime_config() or {}
+        mode = str(cfg.get("amount_mode", "amount")).lower()
+        return mode if mode in ("amount", "percent") else "amount"
+
+    def _get_candle_str(self, current_time) -> str:
+        tf = str(self.timeframe or "5m").lower().strip()
+        try:
+            value = int(tf[:-1])
+            unit = tf[-1]
+            seconds = value * {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[unit]
+            epoch = int(current_time.timestamp())
+            aligned = epoch - (epoch % seconds)
+            return datetime.fromtimestamp(aligned, tz=current_time.tzinfo).strftime("%Y-%m-%d %H:%M")
+        except Exception:
+            return current_time.strftime("%Y-%m-%d %H:%M")
+
+    def _data_is_stale(self, pair, current_time, df=None) -> bool:
+        """实盘行情新鲜度门禁：最后一根已完成 K 线过旧时禁止加减仓。"""
+        if self._is_backtesting():
+            return False
+        try:
+            if df is None:
+                df, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+            if df is None or df.empty:
+                return True
+            row = df.iloc[-2] if len(df) >= 2 else df.iloc[-1]
+            candle_ts = pd.Timestamp(row.get("date"))
+            now = pd.Timestamp(current_time)
+            if now.tzinfo is None:
+                now = now.tz_localize("UTC")
+            else:
+                now = now.tz_convert("UTC")
+            if candle_ts.tzinfo is None:
+                candle_ts = candle_ts.tz_localize("UTC")
+            else:
+                candle_ts = candle_ts.tz_convert("UTC")
+            age = (now - candle_ts).total_seconds()
+            threshold = max(120.0, self._timeframe_seconds() * 2.5)
+            if age <= threshold:
+                return False
+            bucket = int(now.timestamp() // max(60, self._timeframe_seconds()))
+            key = (pair, bucket)
+            if key not in self._stale_data_logged:
+                if len(self._stale_data_logged) > 256:
+                    self._stale_data_logged.clear()
+                self._stale_data_logged[key] = True
+                logger.warning(
+                    f"{GRID_TAG} 行情数据过期，跳过加减仓 | {pair} | "
+                    f"最后K线={candle_ts} | age={age:.0f}s > {threshold:.0f}s"
+                )
+            return True
+        except Exception:
+            return False
+
+    def _order_filled_quantity(self, order) -> float:
+        for attr in ("safe_filled", "filled"):
+            try:
+                value = getattr(order, attr, None)
+                if callable(value): value = value()
+                if value is not None and float(value) > 0: return abs(float(value))
+            except Exception:
+                pass
+        try:
+            return abs(float(getattr(order, "amount", 0) or 0))
+        except Exception:
+            return 0.0
+
+    def _prefetched_bounds_for_pair(self, pair):
+        """动态白名单扫描预取的交易对专属网格区间（grid_prefetch_range kv）"""
+        if self._is_backtesting():
+            return None
+        if not pair:
+            return None
+        try:
+            from core.config_manager import ConfigManager
+            raw = ConfigManager.get_bot_kv(f"grid_prefetch_range_{self._bot_id}_{self._side_str}")
+            if isinstance(raw, dict):
+                info = (raw.get("pairs") or {}).get(pair)
+                if isinstance(info, dict):
+                    lower = float(info.get("lower") or 0)
+                    upper = float(info.get("upper") or 0)
+                    if lower > 0 and upper > lower:
+                        return lower, upper
+        except Exception:
+            pass
+        return None
+
+    def _maybe_fetch_grid_bounds(self):
+        """边界缺失且启用 smart_range_mode 时，后台请求后端计算白名单各币的网格区间"""
+        try:
+            if self._is_backtesting():
+                return
+            g = self._grid_cfg()
+            mode = str(g.get("smart_range_mode", "") or "").lower()
+            days_map = {"aggressive": 7, "moderate": 30, "conservative": 90}
+            if mode not in days_map:
+                return
+            now = time.time()
+            if now - getattr(self, "_bounds_fetch_ts", 0.0) < 60:
+                return
+            self._bounds_fetch_ts = now
+
+            import os
+            import threading
+            import requests
+            api_base = os.environ.get('DCATP_API_URL', 'http://localhost:9000')
+            pairs = (self.config.get('exchange', {}) or {}).get('pair_whitelist', []) or []
+            if not pairs:
+                return
+            payload = {
+                "bot_id": self._bot_id,
+                "side": self._side_str,
+                "days": days_map[mode],
+                "pairs": pairs,
+                "persist": True,
+            }
+
+            def _fetch():
+                try:
+                    # 服务间密钥：策略进程无用户登录态，带 X-Service-Token 走双通道鉴权
+                    _svc = os.environ.get('DCATP_SERVICE_TOKEN', '')
+                    _headers = {"X-Service-Token": _svc} if _svc else {}
+                    r = requests.post(f"{api_base}/api/scanner/range/bot", json=payload, headers=_headers, timeout=60)
+                    logger.info(f"{GRID_TAG} 网格区间预取完成 | status={r.status_code}")
+                except Exception as e:
+                    logger.warning(f"{GRID_TAG} 网格区间预取失败: {e}")
+
+            threading.Thread(target=_fetch, daemon=True).start()
+            logger.info(f"{GRID_TAG} 网格边界缺失，已触发区间预取 | mode={mode} | pairs={pairs}")
+        except Exception as e:
+            logger.warning(f"{GRID_TAG} 触发区间预取异常: {e}")
+
+    def _runtime_grid_bounds(self, pair=None):
+        if self._is_backtesting() and self._smart_range_days():
+            return (
+                self._cfg_float(self._grid_cfg(), "lower_price", 0.0),
+                self._cfg_float(self._grid_cfg(), "upper_price", 0.0),
+            )
+        if pair:
+            runtime = self._get_bot_grid_runtime(pair)
+            if runtime:
+                return runtime
+            # 动态白名单新币优先使用后端预取的专属区间
+            pre = self._prefetched_bounds_for_pair(pair)
+            if pre:
+                return pre
+        g = self._grid_cfg()
+        runtime = self._get_bot_grid_runtime()
+        if runtime:
+            return runtime
+        lower = self._cfg_float(g, "lower_price", 0.0)
+        upper = self._cfg_float(g, "upper_price", 0.0)
+        # 边界无效时尝试向后端请求计算（smart_range_mode 模式）
+        if not (lower > 0 and upper > lower):
+            self._maybe_fetch_grid_bounds()
+
+        # ★ 自适应区间：不再覆盖网格边界。
+        # 波动率仅作为加仓步长系数（trade.grid_vol_step_factor），
+        # 基准区间（极值/手动/预取）始终保留。
+
+        return lower, upper
+
+    # ============================================================
+    # 自适应区间功能（基于波动率动态调整网格区间）
+    # ============================================================
+
+    def _is_adaptive_range_enabled(self) -> bool:
+        """检查是否启用自适应区间"""
+        g = self._grid_cfg()
+        return bool(g.get("adaptive_range_enable", False))
+
+    def _adaptive_range_min_pct(self) -> float:
+        """最小区间宽度（相对于价格的百分比）"""
+        g = self._grid_cfg()
+        try:
+            return float(g.get("adaptive_range_min_pct", 0.02) or 0.02)
+        except (TypeError, ValueError):
+            return 0.02
+
+    def _adaptive_range_max_pct(self) -> float:
+        """最大区间宽度（相对于价格的百分比）"""
+        g = self._grid_cfg()
+        try:
+            return float(g.get("adaptive_range_max_pct", 0.30) or 0.30)
+        except (TypeError, ValueError):
+            return 0.30
+
+    def _adaptive_range_multiplier(self) -> float:
+        """区间宽度倍数调整"""
+        g = self._grid_cfg()
+        try:
+            return float(g.get("adaptive_range_multiplier", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            return 1.0
+
+    def _adaptive_range_smooth(self) -> bool:
+        """是否启用平滑处理"""
+        g = self._grid_cfg()
+        return bool(g.get("adaptive_range_smooth", True))
+
+    def _adaptive_range_smooth_factor(self) -> float:
+        """平滑系数（0-1，越大越平滑）"""
+        g = self._grid_cfg()
+        try:
+            return float(g.get("adaptive_range_smooth_factor", 0.7) or 0.7)
+        except (TypeError, ValueError):
+            return 0.7
+
+    def _get_current_price(self, pair, current_time=None) -> float:
+        """获取当前价格（使用最新K线收盘价）
+        回测时使用current_time截断数据，避免未来函数
+        """
+        try:
+            df, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+            if df is None or df.empty:
+                return 0.0
+
+            # 回测时截断到current_time之前的数据
+            if self._is_backtesting() and current_time is not None and "date" in df:
+                try:
+                    ts = pd.Timestamp(current_time)
+                    ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+                    dates = df["date"]
+                    if not isinstance(dates.dtype, pd.DatetimeTZDtype):
+                        dates = pd.to_datetime(dates, utc=True, errors="coerce")
+                    limit = ts - pd.Timedelta(seconds=self._timeframe_seconds())
+                    idx = int(dates.searchsorted(limit, side="right"))
+                    df = df.iloc[:idx] if idx > 0 else None
+                    if df is None or df.empty:
+                        return 0.0
+                except Exception:
+                    pass
+
+            # 使用最后一根K线的收盘价
+            return float(df['close'].iloc[-1])
+        except Exception:
+            return 0.0
+
+    def _clear_full_reduce_retry(self, trade):
+        """统一清理碎片平仓重试锁的内存与持久化字段，防止不一致。"""
+        self._full_reduce_retry_after.pop(trade.id, None)
+        self._set(trade, "grid_full_reduce_retry_until", None)
+
+    def _schedule_full_reduce_retry(self, trade, current_time, seconds: float = 60.0):
+        """整笔/尾仓清理被拒后做一次退避，避免每个周期重复请求与刷日志。"""
+        try:
+            until = float(current_time.timestamp()) + max(1.0, float(seconds or 60.0))
+        except Exception:
+            return
+        self._full_reduce_retry_after[trade.id] = until
+        self._set(trade, "grid_full_reduce_retry_until", until)
+
+    def _clear_full_exit_fallback(self, trade):
+        self._set(trade, "grid_full_exit_reason", None)
+
+    def _resolve_min_exit_stake(self, trade, price: float, kwargs: dict) -> float:
+        try:
+            value = float((kwargs or {}).get("min_exit_stake", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value > 0:
+            return value
+        try:
+            exchange = getattr(self.dp, "_exchange", None)
+            if exchange is not None and hasattr(exchange, "get_min_pair_stake_amount"):
+                value = float(exchange.get_min_pair_stake_amount(trade.pair, float(price), -0.1) or 0.0)
+        except Exception:
+            value = 0.0
+        return max(0.0, value)
+
+    def _full_close_adjust_allowed(self, trade, price: float, min_exit_stake: float) -> bool:
+        """检查返回 -trade_stake 是否能通过 freqtrade 负仓位调整整笔平仓。
+
+        freqtrade 会把负 stake 再换算为数量并做精度截断；若剩余价值小于
+        min_exit_stake 会直接拒绝下单。此时改走 custom_exit 整笔退出，
+        避免回测/实盘反复请求同一笔清理却永远不成交。
+        """
+        try:
+            actual_amount = float(getattr(trade, "amount", 0.0) or 0.0)
+            trade_stake = float(getattr(trade, "stake_amount", 0.0) or 0.0)
+            price = float(price or 0.0)
+        except (TypeError, ValueError):
+            return False
+        if actual_amount <= 0 or trade_stake <= 0 or price <= 0:
+            return False
+        try:
+            min_qty, amount_step, min_cost = self._get_amount_limits(trade)
+        except Exception:
+            min_qty, amount_step, min_cost = 0.0, 0.0, 0.0
+        exchange = getattr(self.dp, "_exchange", None)
+        executable_qty = actual_amount
+        if exchange is not None and hasattr(exchange, "amount_to_contract_precision"):
+            try:
+                executable_qty = float(exchange.amount_to_contract_precision(trade.pair, actual_amount))
+            except Exception:
+                executable_qty = actual_amount
+        elif amount_step > 0:
+            executable_qty = np.floor((actual_amount + amount_step * 1e-9) / amount_step) * amount_step
+        if not np.isfinite(executable_qty) or executable_qty <= 0:
+            return False
+        return pure_full_close_adjust_allowed(
+            actual_amount, price, min_exit_stake,
+            executable_qty, min_qty, min_cost,
+        )
+
+    def _request_full_exit(self, trade, reason: str, current_time, price: float,
+                           trade_stake: float, kwargs: dict):
+        """整笔/尾仓清理统一入口：可走负仓位调整则保持原逻辑，否则切到 custom_exit。"""
+        min_exit_stake = self._resolve_min_exit_stake(trade, price, kwargs)
+        if self._full_close_adjust_allowed(trade, price, min_exit_stake):
+            return -float(trade_stake), reason
+        previous = self._get(trade, "grid_full_exit_reason", None)
+        self._set(trade, "grid_full_exit_reason", reason)
+        if previous != reason:
+            logger.info(
+                f"{GRID_TAG} 整笔平仓无法通过负仓位调整成交，切换 custom_exit 清理 | "
+                f"Pair={trade.pair} | reason={reason} | "
+                f"数量={float(getattr(trade, 'amount', 0) or 0):.8f} | "
+                f"最小退出金额={min_exit_stake:.6f}"
+            )
+        return None
+
+    def _combo_exit_reason(self, trade_id):
+        bot_id = self._get_bot_id()
+        if bot_id is None or trade_id is None:
+            return None
+
+        key = f"combo_exit_reason_{bot_id}_{trade_id}"
+        try:
+            from core.config_manager import ConfigManager
+
+            marker = ConfigManager.get_bot_kv(key)
+            if not isinstance(marker, dict):
+                return None
+            reason = str(marker.get("reason") or "")
+            set_at = float(marker.get("set_at") or 0)
+            if not reason.startswith("combo_") or time.time() - set_at > 600:
+                return None
+            return reason
+        except Exception:
+            logger.exception(f"{GRID_TAG} 读取联合止盈平仓原因失败 | trade_id={trade_id}")
+            return None
+
+    def _clear_combo_exit_reason(self, trade_id):
+        bot_id = self._get_bot_id()
+        if bot_id is None or trade_id is None:
+            return
+        try:
+            from core.config_manager import ConfigManager
+
+            ConfigManager.set_bot_kv(f"combo_exit_reason_{bot_id}_{trade_id}", None)
+        except Exception:
+            logger.exception(f"{GRID_TAG} 清理联合止盈平仓原因失败 | trade_id={trade_id}")
+
+    def _dynamic_whitelist_enabled(self) -> bool:
+        """网格策略：多因子模式下读取 grid.dynamic_whitelist（DCA 走 pair_switch 配置）"""
+        if self._is_backtesting():
+            return False
+        if self._grid_cfg().get("hedge_mode"):
+            return True
+        if super()._dynamic_whitelist_enabled():
+            return True
+        return bool(self._grid_cfg().get("dynamic_whitelist", False))
+
+    def _hedge_group(self) -> str:
+        """对冲组名：仅 hedge_mode 开启时返回 hedge_group，用于联合止盈换币协调"""
+        g = self._grid_cfg()
+        if not g.get("hedge_mode"):
+            return ""
+        return str(g.get("hedge_group") or "")
+
+    def _dynamic_whitelist_interval_hours(self) -> float:
+        """网格策略：定时间隔读 grid.dynamic_whitelist_interval_hours（DCA 走 pair_switch 配置）"""
+        try:
+            v = float(self._grid_cfg().get("dynamic_whitelist_interval_hours", 2.0))
+        except Exception:
+            v = 4.0
+        return max(0.0, v)
+
+    def _build_grid_levels(self, lower=None, upper=None):
+        g = self._grid_cfg()
+        if lower is None or upper is None:
+            lower, upper = self._runtime_grid_bounds()
+        count = self._cfg_int(g, "grid_count", 0)
+        algo = str(g.get("spacing_algo", "arithmetic")).lower()
+        return pure_grid_levels(lower, upper, count, algo)
+
+    # ★ 新增：动态获取网格步长
+    def _get_grid_step_for_bounds(self, lower: float, upper: float) -> float:
+        g = self._grid_cfg()
+        count = self._cfg_int(g, "grid_count", 0)
+        algo = str(g.get("spacing_algo", "arithmetic")).lower()
+        return pure_grid_step(lower, upper, count, algo)
+
+    def _grid_step_at_price(self, lower: float, upper: float, price: float) -> float:
+        g = self._grid_cfg()
+        count = self._cfg_int(g, "grid_count", 0)
+        algo = str(g.get("spacing_algo", "arithmetic")).lower()
+        return pure_grid_step_at_price(lower, upper, count, algo, price)
+
+    def _get_grid_step(self, pair=None) -> float:
+        lower, upper = self._runtime_grid_bounds(pair)
+        return self._get_grid_step_for_bounds(
+            lower,
+            upper,
+        )
+
+    def _trade_grid_step(self, trade) -> float:
+        """按交易自身的动态网格边界计算步长（优先于全局共享边界）"""
+        g = self._grid_cfg()
+        dl = self._get_float(trade, "grid_dyn_lower", self._cfg_float(g, "lower_price", 0.0))
+        du = self._get_float(trade, "grid_dyn_upper", self._cfg_float(g, "upper_price", 0.0))
+        return self._get_grid_step_for_bounds(dl, du)
+
+    def _shift_dynamic_grid(self, trade, direction: int) -> bool:
+        """Move the live grid one spacing after the triggering order is filled."""
+        g = self._grid_cfg()
+        lower = self._get_float(trade, "grid_dyn_lower", self._cfg_float(g, "lower_price", 0.0))
+        upper = self._get_float(trade, "grid_dyn_upper", self._cfg_float(g, "upper_price", 0.0))
+        step = self._get_grid_step_for_bounds(lower, upper)
+        if direction == 0 or step <= 0:
+            return False
+        if str(g.get("spacing_algo", "arithmetic")).lower() == "geometric":
+            count = self._cfg_int(g, "grid_count", 0)
+            ratio = (upper / lower) ** (1.0 / count) if count > 0 else 0.0
+            if not np.isfinite(ratio) or ratio <= 1:
+                return False
+            lower *= ratio ** direction
+            upper *= ratio ** direction
+        else:
+            lower += direction * step
+            upper += direction * step
+        self._set(trade, "grid_dyn_lower", lower)
+        self._set(trade, "grid_dyn_upper", upper)
+        self._set_bot_grid_runtime(lower, upper, pair=trade.pair)
+        logger.info(
+            f"{GRID_TAG} 动态网格移动 | 方向={'上移' if direction > 0 else '下移'}"
+            f" | 新区间=[{lower:.4f}, {upper:.4f}]"
+        )
+        return True
+
+    def _check_and_apply_trailing(self, trade, close_price: float, pair=None) -> bool:
+        """
+        检查收盘价是否越界，如果越界且开启了追踪，则主动平移网格。
+        返回 True 表示发生了平移。
+        """
+        g = self._grid_cfg()
+        trailing_up = bool(g.get("trailing_up", False))
+        trailing_down = bool(g.get("trailing_down", False))
+
+        if not trailing_up and not trailing_down:
+            return False
+
+        if trade is not None:
+            pair = trade.pair
+            dyn_lower = self._get_float(
+                trade, "grid_dyn_lower", self._cfg_float(g, "lower_price", 0.0)
+            )
+            dyn_upper = self._get_float(
+                trade, "grid_dyn_upper", self._cfg_float(g, "upper_price", 0.0)
+            )
+        else:
+            runtime = self._runtime_grid_bounds(pair)
+            dyn_lower, dyn_upper = runtime
+        step = self._get_grid_step_for_bounds(dyn_lower, dyn_upper)
+
+        if step <= 0:
+            return False
+
+        geometric = str(g.get("spacing_algo", "arithmetic")).lower() == "geometric"
+        count = self._cfg_int(g, "grid_count", 0)
+        ratio = (dyn_upper / dyn_lower) ** (1.0 / count) if geometric and count > 0 else 0.0
+        if geometric and (not np.isfinite(ratio) or ratio <= 1):
+            return False
+
+        shifted = False
+        # 向上追踪
+        upper_step = dyn_upper * (ratio - 1) if geometric else step
+        if trailing_up and close_price > (dyn_upper + upper_step * 0.5):
+            shift_count = (
+                max(
+                    1,
+                    math.ceil(
+                        np.log(close_price / dyn_upper) / np.log(ratio) - 1e-12
+                    ),
+                )
+                if geometric
+                else int((close_price - dyn_upper) / step) + 1
+            )
+            if geometric:
+                shift_factor = ratio ** shift_count
+                dyn_upper *= shift_factor
+                dyn_lower *= shift_factor
+            else:
+                shift_distance = shift_count * step
+                dyn_upper += shift_distance
+                dyn_lower += shift_distance
+            shifted = True
+            logger.info(
+                f"{GRID_TAG} {CYAN}▲ 主动触发向上追踪{RESET} | 收盘价={close_price:.4f} | "
+                f"突破缓冲带 | 平移{shift_count}格 | 新区间=[{dyn_lower:.4f}, {dyn_upper:.4f}]"
+            )
+
+        # 向下追踪
+        lower_step = dyn_lower * (1 - 1 / ratio) if geometric else step
+        if not shifted and trailing_down and close_price < (dyn_lower - lower_step * 0.5):
+            shift_count = (
+                max(
+                    1,
+                    math.ceil(
+                        np.log(dyn_lower / close_price) / np.log(ratio) - 1e-12
+                    ),
+                )
+                if geometric
+                else int((dyn_lower - close_price) / step) + 1
+            )
+            if geometric:
+                shift_factor = ratio ** shift_count
+                dyn_upper /= shift_factor
+                dyn_lower /= shift_factor
+            else:
+                shift_distance = shift_count * step
+                dyn_upper -= shift_distance
+                dyn_lower -= shift_distance
+            shifted = True
+            logger.info(
+                f"{GRID_TAG} {CYAN}▼ 主动触发向下追踪{RESET} | 收盘价={close_price:.4f} | "
+                f"突破缓冲带 | 平移{shift_count}格 | 新区间=[{dyn_lower:.4f}, {dyn_upper:.4f}]"
+            )
+
+        if shifted:
+            runtime_state = {
+                "pair": pair,
+                "fill_token": f"trail_{int(close_price * 10000)}",
+            }
+            if trade is not None:
+                self._set(trade, "grid_dyn_lower", dyn_lower)
+                self._set(trade, "grid_dyn_upper", dyn_upper)
+
+                # 锚定跟踪网格：平移后加/减仓价位统一由最近成交价 ± step 推导
+                anchor_levels = self._grid_anchor_levels(trade, dyn_lower, dyn_upper)
+                if anchor_levels:
+                    _, _, next_add_p, next_reduce_p = anchor_levels
+                    self._set(trade, "grid_next_add_price", next_add_p)
+                    self._set(trade, "grid_next_reduce_price", next_reduce_p)
+
+                runtime_state.update({
+                    "last_fill_price": self._get_float(trade, "grid_last_fill_price", 0.0),
+                    "next_add_price": self._get_float(trade, "grid_next_add_price", 0.0),
+                    **self._runtime_action_levels(trade, dyn_lower, dyn_upper),
+                })
+
+            self._set_bot_grid_runtime(dyn_lower, dyn_upper, **runtime_state)
+            return True
+        return False
+
+    def _grid_runtime_signature(self) -> str:
+        g = self._grid_cfg()
+        # ★ 核心修改：截取字符串的前半部分（比如网格数量和算法）作为唯一标识，
+        # 不再把上下限价格包含在签名里，这样即使重启，也能认出是同一个机器人！
+        return "|".join(
+            str(g.get(key, ""))
+            for key in ("grid_count", "spacing_algo")
+        )
+
+    def _grid_pair_runtime_key(self, pair, suffix: str) -> str:
+        return self._grid_kv_key(f"runtime_{suffix}_{pair}")
+
+    def _get_bot_grid_runtime(self, pair=None):
+        if self._is_backtesting():
+            return None
+        try:
+            from core.config_manager import ConfigManager
+            if ConfigManager.get_bot_kv(self._grid_kv_key("runtime_signature")) != self._grid_runtime_signature():
+                return None
+            if pair:
+                state = ConfigManager.get_bot_kv(self._grid_pair_runtime_key(pair, "state"))
+                if isinstance(state, dict) and state.get("pair") == pair:
+                    lower = float(ConfigManager.get_bot_kv(
+                        self._grid_pair_runtime_key(pair, "lower")
+                    ) or 0)
+                    upper = float(ConfigManager.get_bot_kv(
+                        self._grid_pair_runtime_key(pair, "upper")
+                    ) or 0)
+                    if lower > 0 and upper > lower:
+                        return lower, upper
+
+                # Read pair-tagged runtime state written before per-pair storage was added.
+                state = ConfigManager.get_bot_kv(self._grid_kv_key("runtime_state"))
+                if not isinstance(state, dict) or state.get("pair") != pair:
+                    return None
+            lower = float(ConfigManager.get_bot_kv(self._grid_kv_key("runtime_lower")) or 0)
+            upper = float(ConfigManager.get_bot_kv(self._grid_kv_key("runtime_upper")) or 0)
+            if lower > 0 and upper > lower:
+                return lower, upper
+        except (TypeError, ValueError):
+            pass
+        return None
+
+    def _set_bot_grid_runtime(self, lower: float, upper: float, **state):
+        if self._is_backtesting():
+            return
+        try:
+            from core.config_manager import ConfigManager
+            ConfigManager.set_bot_kv(self._grid_kv_key("runtime_signature"), self._grid_runtime_signature())
+            ConfigManager.set_bot_kv(self._grid_kv_key("runtime_lower"), float(lower))
+            ConfigManager.set_bot_kv(self._grid_kv_key("runtime_upper"), float(upper))
+            runtime = {
+                "lower": float(lower),
+                "upper": float(upper),
+                "step": self._get_grid_step_for_bounds(lower, upper),
+                "side": self._side_str,
+                "signature": self._grid_runtime_signature(),
+                "levels": self._build_grid_levels(lower, upper),
+                **state,
+            }
+            ConfigManager.set_bot_kv(self._grid_kv_key("runtime_state"), runtime)
+            pair = state.get("pair")
+            if pair:
+                ConfigManager.set_bot_kv(
+                    self._grid_pair_runtime_key(pair, "lower"), float(lower)
+                )
+                ConfigManager.set_bot_kv(
+                    self._grid_pair_runtime_key(pair, "upper"), float(upper)
+                )
+                ConfigManager.set_bot_kv(
+                    self._grid_pair_runtime_key(pair, "state"), runtime
+                )
+        except Exception:
+            logger.exception(f"{GRID_TAG} 保存动态网格状态失败")
+
+    def _newest_grid_slot(self, positions):
+        """返回最新建仓格 (idx, entry)；无持仓格时返回 (None, 0.0)。"""
+        best_idx = None
+        best_entry = 0.0
+        for k, v in (positions or {}).items():
+            if not isinstance(v, dict):
+                continue
+            try:
+                idx = int(k)
+                entry = float(v.get("entry", 0.0) or 0.0)
+                qty = float(v.get("qty", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if entry > 0 and qty > 0 and np.isfinite(entry) and (
+                    best_idx is None or idx > best_idx
+            ):
+                best_idx = idx
+                best_entry = entry
+        return best_idx, best_entry
+
+    def _grid_anchor_price(self, trade, positions=None) -> float:
+        """减仓锚点 = 下一剩余格 entry（LIFO 最新一格），不再跟随平仓成交价。
+
+        减仓只针对最新一格止盈；该格完全平掉后，锚点自动回退到下一个剩余格，
+        避免价格停留在旧减仓线外侧时连续减掉更早、更低的格位（空头会变成亏损平仓）。
+        无剩余格时才回退 grid_last_fill_price / open_rate。
+        """
+        if positions is None:
+            positions = self._get_grid_positions(trade)
+        _, next_entry = self._newest_grid_slot(positions)
+        if next_entry > 0:
+            stored = self._get_float(trade, "grid_reduce_anchor_price", 0.0)
+            if stored <= 0 or abs(stored - next_entry) > max(1e-8, next_entry * 1e-9):
+                self._set(trade, "grid_reduce_anchor_price", next_entry)
+            return float(next_entry)
+        last_fill = self._get_float(trade, "grid_last_fill_price", 0.0)
+        if last_fill > 0 and np.isfinite(last_fill):
+            return float(last_fill)
+        try:
+            return float(getattr(trade, "open_rate", 0.0) or 0.0)
+        except Exception:
+            return 0.0
+
+    def _grid_anchor_levels(self, trade, lower=None, upper=None):
+        """返回当前加仓线/减仓线。
+
+        减仓侧锚点 = 下一剩余格 entry（逐格独立止盈）；加仓侧锚点 =
+        grid_add_anchor_price（最近一次真实加仓成交价，或由本次真实减仓按
+        classic/scalping/follow 模式更新后的回补锚点）。
+        """
+        g = self._grid_cfg()
+        if lower is None or upper is None:
+            lower = self._get_float(trade, "grid_dyn_lower", self._cfg_float(g, "lower_price", 0.0))
+            upper = self._get_float(trade, "grid_dyn_upper", self._cfg_float(g, "upper_price", 0.0))
+        positions = self._get_grid_positions(trade)
+        anchor = self._grid_anchor_price(trade, positions)
+        if anchor <= 0 or not np.isfinite(anchor):
+            return None
+        add_anchor = self._get_float(trade, "grid_add_anchor_price", 0.0)
+        if add_anchor <= 0 or not np.isfinite(add_anchor):
+            add_anchor = anchor
+        step = self._grid_step_at_price(lower, upper, anchor)
+        if step <= 0:
+            return None
+        add_base_step = self._grid_step_at_price(lower, upper, add_anchor)
+        if add_base_step <= 0:
+            add_base_step = step
+        add_step = add_base_step * self._grid_add_step_mult(trade)
+        next_reduce = self._grid_next_reduce_price(trade, anchor, step)
+        next_add = add_anchor + add_step if self._is_short else add_anchor - add_step
+        return anchor, step, next_add, next_reduce
+
+    def _grid_add_step_mult(self, trade) -> float:
+        """加仓步长系数 = 动态加仓系数 × 波动率系数。薄封装纯函数 pure_grid_add_step_mult。"""
+        g = self._grid_cfg()
+        enabled = bool(g.get("dynamic_step_enable", False))
+        factor = g.get("dynamic_step_factor", 0.2)
+        try:
+            streak = int(self._get_int(trade, "grid_add_streak", 0) or 0)
+        except Exception:
+            streak = 0
+        vol = self._get_float(trade, "grid_vol_step_factor", 1.0)
+        return pure_grid_add_step_mult(streak, factor, vol, enabled)
+
+    def _grid_next_add_price(self, trade, anchor_price: float, step: float) -> float:
+        """加仓触发价 = 锚点 ∓ 动态步长（空头向上、多头向下）；step<=0 时返回锚点。"""
+        if step <= 0 or anchor_price <= 0 or not np.isfinite(anchor_price):
+            return anchor_price
+        add_step = step * self._grid_add_step_mult(trade)
+        return anchor_price + add_step if self._is_short else anchor_price - add_step
+
+    def _grid_add_size_mult(self, trade) -> float:
+        """加仓金额衰减系数（倒金字塔 Anti-Martingale）：mult = factor ^ grid_add_streak。薄封装纯函数。"""
+        g = self._grid_cfg()
+        enabled = bool(g.get("add_size_decay_enable", False))
+        try:
+            streak = int(self._get_int(trade, "grid_add_streak", 0) or 0)
+        except Exception:
+            streak = 0
+        return pure_grid_add_size_mult(streak, g.get("add_size_decay_factor", 0.9), enabled)
+
+    def _calc_grid_add_amount(self, trade, price: float) -> float:
+        """加仓保证金 = 基础单格保证金 × 衰减系数（decay 在最小保证金钳制前应用）。"""
+        return self._calc_grid_amount(trade, price, decay=True)
+
+    def _grid_unrealized_usdt(self, trade, rate: float) -> float:
+        """分格口径浮动盈亏（USDT）：Σ (rate-entry)*qty - 预估手续费。薄封装纯函数。"""
+        positions = self._get_grid_positions(trade)
+        return pure_unrealized_usdt(
+            positions, rate, self._is_short,
+            fee_open=float(getattr(trade, "fee_open", 0.0005) or 0.0005),
+            fee_close=float(getattr(trade, "fee_close", 0.0005) or 0.0005),
+        )
+
+    # ============================================================
+    # 趋势过滤功能（防逼空/防暴跌）
+    # ============================================================
+
+    def _trend_filter_master_enabled(self, trend_cfg=None) -> bool:
+        """趋势过滤完全耦合总开关：前端只有一个按钮。
+
+        enabled 显式存在时以它为准；旧配置缺 enabled 时任一子层
+        （fast/slow/ema/daily）开启即视为总开关开启。动量层与 EMA
+        结构层（4h + 日线）统一由该总开关派生，启用即同时启用两层；
+        后端落库/配置生成时还会把五个子 key 归一化为同值，双保险。
+        """
+        if trend_cfg is None:
+            trend_cfg = self._grid_cfg().get("trend_filter") or {}
+        if not isinstance(trend_cfg, dict):
+            return False
+        if "enabled" in trend_cfg and trend_cfg.get("enabled") is not None:
+            return bool(trend_cfg.get("enabled"))
+        return any(
+            bool(trend_cfg.get(key, False))
+            for key in ("fast_window_enable", "slow_window_enable", "ema_enable", "daily_enable")
+        )
+
+    def _is_trend_filter_enabled(self, trade) -> bool:
+        """检查是否启用趋势过滤（完全耦合总开关）"""
+        return self._trend_filter_master_enabled()
+
+    def _get_trend_filter_config(self, trade) -> dict:
+        """获取趋势过滤配置"""
+        return {}  # 无需配置参数
+
+    def _get_pair_ohlcv_frame(self, pair, timeframe):
+        """返回 pair/timeframe 的原始 OHLCV dataframe。
+
+        必须用 get_pair_dataframe（实盘读交易所缓存、回测读本地历史并按
+        _set_dataframe_max_date 截断），不能用 get_analyzed_dataframe——
+        后者只缓存主周期 5m 的 analyzed dataframe，4h/1d 永远为空，
+        会导致趋势/EMA/日线过滤静默失效。
+        """
+        try:
+            df = self.dp.get_pair_dataframe(pair=pair, timeframe=timeframe)
+        except Exception as e:
+            logger.debug(f"{GRID_TAG} [{pair}] {timeframe} K线获取失败: {e}")
+            return None
+        if df is None or df.empty:
+            return None
+        return df
+
+    def _get_4h_frame(self, pair, current_time=None):
+        """返回 4h OHLCV dataframe（仅已收盘 K 线），按缓存桶缓存正/负结果。
+        回测时 get_pair_dataframe 已按 current_time 截断历史，这里再按
+        current_time-4h 只保留已收盘 4h；实盘剔除末根形成中 K 线——
+        两侧口径一致，保证趋势过滤/自适应区间指标可用。
+        """
+        bucket = self._trend_cache_bucket(current_time)
+        cached = self._trend_filter_4h_frame_cache.get(pair)
+        if cached is not None and cached.get("bucket") == bucket:
+            return cached.get("frame")
+        try:
+            df = self._get_pair_ohlcv_frame(pair, "4h")
+            if df is None:
+                self._trend_filter_4h_frame_cache[pair] = {"bucket": bucket, "frame": None}
+                return None
+            if "date" not in df:
+                self._trend_filter_4h_frame_cache[pair] = {"bucket": bucket, "frame": df}
+                return df
+            if self._is_backtesting() and current_time is None:
+                closed = df
+            else:
+                ts = pd.Timestamp(current_time) if current_time is not None else pd.Timestamp.now(tz="UTC")
+                ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+                dates = df["date"]
+                if not isinstance(dates.dtype, pd.DatetimeTZDtype):
+                    dates = pd.to_datetime(dates, utc=True, errors="coerce")
+                limit = ts - pd.Timedelta(hours=4)
+                idx = int(dates.searchsorted(limit, side="right"))
+                closed = df.iloc[:idx] if idx > 0 else None
+            self._trend_filter_4h_frame_cache[pair] = {
+                "bucket": bucket,
+                "frame": closed,
+            }
+            return closed
+        except Exception:
+            self._trend_filter_4h_frame_cache[pair] = {"bucket": bucket, "frame": None}
+            return None
+
+    def _get_1d_frame(self, pair, current_time=None):
+        """返回 1d OHLCV dataframe（仅已收盘日 K 线），口径与 _get_4h_frame 一致：
+        回测按 current_time 截断、实盘剔除末根形成中 K 线，两侧只用已收盘日线。"""
+        bucket = self._trend_cache_bucket(current_time)
+        cached = self._trend_filter_1d_frame_cache.get(pair)
+        if cached is not None and cached.get("bucket") == bucket:
+            return cached.get("frame")
+        try:
+            df = self._get_pair_ohlcv_frame(pair, "1d")
+            if df is None:
+                self._trend_filter_1d_frame_cache[pair] = {"bucket": bucket, "frame": None}
+                return None
+            if "date" not in df:
+                self._trend_filter_1d_frame_cache[pair] = {"bucket": bucket, "frame": df}
+                return df
+            if self._is_backtesting() and current_time is None:
+                closed = df
+            else:
+                ts = pd.Timestamp(current_time) if current_time is not None else pd.Timestamp.now(tz="UTC")
+                ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+                dates = df["date"]
+                if not isinstance(dates.dtype, pd.DatetimeTZDtype):
+                    dates = pd.to_datetime(dates, utc=True, errors="coerce")
+                limit = ts - pd.Timedelta(days=1)
+                idx = int(dates.searchsorted(limit, side="right"))
+                closed = df.iloc[:idx] if idx > 0 else None
+            self._trend_filter_1d_frame_cache[pair] = {
+                "bucket": bucket,
+                "frame": closed,
+            }
+            return closed
+        except Exception:
+            self._trend_filter_1d_frame_cache[pair] = {"bucket": bucket, "frame": None}
+            return None
+
+    def _trend_cache_bucket(self, current_time=None) -> int:
+        """指标缓存桶：实盘按 15 分钟真实时间；回测按当前 4h K 线分桶，
+        避免回测在同一真实时间内跨越多个模拟时点复用旧指标。"""
+        if self._is_backtesting():
+            try:
+                ts = pd.Timestamp(current_time)
+                return int(ts.timestamp() // 14400)
+            except Exception:
+                return -1
+        return int(time.time() // 900)
+
+    def _auto_select_trend_mode(self, pair, current_time=None) -> str:
+        """自动选择趋势判断模式（基于币种波动特性）"""
+        bucket = self._trend_cache_bucket(current_time)
+        cache = self._trend_filter_4h_cache.get(pair, {})
+        if bucket >= 0 and cache.get("bucket") == bucket and "mode" in cache:
+            return cache.get("mode", "fixed")
+        mode = self._compute_trend_mode(pair, current_time)
+        if bucket >= 0:
+            existing_cache = self._trend_filter_4h_cache.get(pair, {})
+            self._trend_filter_4h_cache[pair] = {
+                **existing_cache,
+                "bucket": bucket,
+                "mode": mode,
+            }
+        return mode
+
+    def _compute_trend_mode(self, pair, current_time=None) -> str:
+        try:
+            df = self._get_4h_frame(pair, current_time)
+            if df is None or len(df) < 30:
+                return "fixed"  # 数据不足，回退到固定阈值
+
+            closes = df['close'].astype(float)
+
+            # 计算近 30 根的涨跌幅
+            rets = []
+            for i in range(1, min(31, len(closes))):
+                if closes[i - 1] > 0:
+                    ret = (float(closes[i]) / float(closes[i - 1]) - 1.0) * 100.0
+                    rets.append(ret)
+
+            if len(rets) < 10:
+                return "fixed"
+
+            rets = np.array(rets)
+            std_ret = np.std(rets)
+            mean_abs_ret = np.mean(np.abs(rets))
+
+            # 根据波动性选择模式
+            # 低波动（平均涨跌幅 < 3%）：固定阈值
+            # 中波动（3% - 8%）：ATR 倍数
+            # 高波动（> 8%）：Z-Score
+            if mean_abs_ret < 3.0:
+                return "fixed"
+            elif mean_abs_ret < 8.0:
+                return "atr"
+            else:
+                return "zscore"
+        except Exception:
+            return "fixed"  # 异常时回退到固定阈值
+
+    def _get_4h_atr(self, pair, current_time=None) -> float:
+        """获取 4h 周期 ATR（平均真实波幅），实盘缓存 15 分钟 / 回测按 4h K 线缓存"""
+        bucket = self._trend_cache_bucket(current_time)
+        cache = self._trend_filter_4h_cache.get(pair, {})
+
+        # 同桶且该指标已算过才命中；缺键时继续计算并合并写回，避免互相覆盖
+        if bucket >= 0 and cache.get("bucket") == bucket and "atr" in cache:
+            return cache.get("atr", 0.0)
+
+        try:
+            df = self._get_4h_frame(pair, current_time)
+            if df is None or len(df) < 15:
+                return 0.0
+
+            high = df['high'].astype(float)
+            low = df['low'].astype(float)
+            close = df['close'].astype(float)
+
+            # 计算 TR（真实波幅）
+            tr1 = high - low
+            tr2 = abs(high - close.shift(1))
+            tr3 = abs(low - close.shift(1))
+            tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+
+            # 14周期 ATR
+            atr = tr.rolling(14).mean().iloc[-1]
+            last_close = float(close.iloc[-1])
+
+            # ATR 转换为百分比
+            atr_pct = (float(atr) / last_close * 100.0) if last_close > 0 else 0.0
+
+            existing_cache = self._trend_filter_4h_cache.get(pair, {})
+            self._trend_filter_4h_cache[pair] = {
+                **existing_cache,
+                "bucket": bucket,
+                "atr": atr_pct
+            }
+            return atr_pct
+        except Exception:
+            return 0.0
+
+    def _get_4h_ret_6b(self, pair, current_time=None) -> float:
+        """获取 4h 周期近 6 根（24h）涨跌幅，实盘缓存 15 分钟 / 回测按 4h K 线缓存"""
+        bucket = self._trend_cache_bucket(current_time)
+        cache = self._trend_filter_4h_cache.get(pair, {})
+
+        if bucket >= 0 and cache.get("bucket") == bucket and "ret_6b" in cache:
+            return cache.get("ret_6b", 0.0)
+
+        try:
+            df = self._get_4h_frame(pair, current_time)
+            if df is None or len(df) < 7:
+                return 0.0
+
+            closes = df['close'].astype(float)
+            ret_6b = (float(closes[-1]) / float(closes[-7]) - 1.0) * 100.0
+
+            # 同时更新缓存（与 ATR 共享缓存桶）
+            existing_cache = self._trend_filter_4h_cache.get(pair, {})
+            self._trend_filter_4h_cache[pair] = {
+                **existing_cache,
+                "bucket": bucket,
+                "ret_6b": ret_6b,
+            }
+            return ret_6b
+        except Exception:
+            return 0.0
+
+    def _get_4h_ret_6b_zscore(self, pair, current_time=None) -> float:
+        """获取 4h 涨跌幅的 Z-Score（标准化值），实盘缓存 15 分钟 / 回测按 4h K 线缓存"""
+        bucket = self._trend_cache_bucket(current_time)
+        cache = self._trend_filter_4h_cache.get(pair, {})
+
+        if bucket >= 0 and cache.get("bucket") == bucket and "ret_6b_zscore" in cache:
+            return cache.get("ret_6b_zscore", 0.0)
+
+        try:
+            df = self._get_4h_frame(pair, current_time)
+            if df is None or len(df) < 30:
+                return 0.0
+
+            closes = df['close'].astype(float)
+
+            # 计算近 30 根的涨跌幅
+            rets = []
+            for i in range(1, min(31, len(closes))):
+                if closes[i - 1] > 0:
+                    ret = (float(closes[i]) / float(closes[i - 1]) - 1.0) * 100.0
+                    rets.append(ret)
+
+            if len(rets) < 10:
+                return 0.0
+
+            rets = np.array(rets)
+            mean_ret = np.mean(rets)
+            std_ret = np.std(rets)
+
+            # 当前 6 根涨跌幅
+            current_ret = (float(closes[-1]) / float(closes[-7]) - 1.0) * 100.0 if len(closes) >= 7 else 0.0
+
+            # Z-Score
+            zscore = (current_ret - mean_ret) / std_ret if std_ret > 0 else 0.0
+
+            # 更新缓存
+            existing_cache = self._trend_filter_4h_cache.get(pair, {})
+            self._trend_filter_4h_cache[pair] = {
+                **existing_cache,
+                "bucket": bucket,
+                "ret_6b_zscore": zscore,
+            }
+            return zscore
+        except Exception:
+            return 0.0
+
+    def _get_4h_window_rets(self, pair, current_time=None) -> dict:
+        """4h 收益率多窗口 {bars: pct}，实盘缓存 15 分钟 / 回测按 4h K 线缓存。
+
+        bars 为回看根数：1=4h、3=12h、6=24h、30=5天、42=7天。
+        数据不足的窗口直接缺省（调用方按未命中处理）。
+        """
+        bucket = self._trend_cache_bucket(current_time)
+        cache = self._trend_filter_4h_cache.get(pair, {})
+
+        if bucket >= 0 and cache.get("bucket") == bucket and "wrets" in cache:
+            return cache.get("wrets", {})
+
+        try:
+            df = self._get_4h_frame(pair, current_time)
+            if df is None or df.empty:
+                return {}
+
+            closes = df['close'].astype(float).values
+            wrets = {}
+            for bars in (1, 3, 6, 30, 42):
+                if len(closes) > bars and float(closes[-bars - 1]) > 0:
+                    wrets[bars] = (float(closes[-1]) / float(closes[-bars - 1]) - 1.0) * 100.0
+
+            existing_cache = self._trend_filter_4h_cache.get(pair, {})
+            self._trend_filter_4h_cache[pair] = {
+                **existing_cache,
+                "bucket": bucket,
+                "wrets": wrets,
+            }
+            return wrets
+        except Exception:
+            return {}
+
+    def _multi_window_params(self) -> dict:
+        """多窗口动量阈值配置（暂停阈值%，复位阈值=暂停阈值一半）"""
+        tf = (self._grid_cfg().get("trend_filter") or {})
+        master = self._trend_filter_master_enabled(tf)
+        return {
+            # 完全耦合：快/慢窗口随趋势过滤总开关一并启用
+            "fast": master,
+            "fast_bar": float(tf.get("fast_bar_pct", 6.0)),
+            "fast_3b": float(tf.get("fast_3b_pct", 12.0)),
+            "slow": master,
+            "slow_30b": float(tf.get("slow_30b_pct", 12.0)),
+            "slow_42b": float(tf.get("slow_42b_pct", 15.0)),
+        }
+
+    @staticmethod
+    def _mw_checks(mw: dict):
+        """返回 [(bars, pause_thresh, label)]，按启用的窗口层展开"""
+        checks = []
+        if mw.get("fast"):
+            checks += [(1, mw["fast_bar"], "4h单根"), (3, mw["fast_3b"], "12h")]
+        if mw.get("slow"):
+            checks += [(30, mw["slow_30b"], "5日"), (42, mw["slow_42b"], "7日")]
+        return checks
+
+    def _get_dynamic_threshold(self, pair, current_time=None) -> tuple[float, float, str]:
+        """根据模式计算动态阈值（暂停阈值，复位阈值，模式名称）"""
+        mode = self._auto_select_trend_mode(pair, current_time)
+
+        if mode == "fixed":
+            # 固定阈值模式（主流币，波动稳定）
+            pause_thresh = 15.0  # 15%
+            resume_thresh = 8.0  # 8%
+        elif mode == "atr":
+            # ATR 倍数模式（中等波动币种）
+            atr = self._get_4h_atr(pair, current_time)
+            multiplier = 3.0
+            pause_thresh = atr * multiplier
+            resume_thresh = atr * (multiplier * 0.5)  # 复位阈值为暂停阈值的 50%
+        elif mode == "zscore":
+            # Z-Score 模式（高波动币种，如 MEME）
+            pause_thresh = 2.5
+            resume_thresh = 1.25  # 复位阈值为暂停阈值的 50%
+        else:
+            # 默认固定阈值
+            pause_thresh = 15.0
+            resume_thresh = 8.0
+
+        return pause_thresh, resume_thresh, mode
+
+    def _check_trend_pause(self, pair, current_time=None) -> tuple[bool, str]:
+        """检查是否应暂停加仓/开新仓（做空遇暴涨/做多遇暴跌）。
+
+        入参直接传 pair 字符串：持仓侧（adjust_trade_position）与
+        入场侧（confirm_trade_entry）共用同一判定，保证两侧口径一致。
+        """
+        if not self._is_trend_filter_enabled(None):
+            return False, ""
+
+        # 4h 数据缺失时指标恒为 0，过滤会静默失效——限频告警一次
+        df4 = self._get_4h_frame(pair, current_time)
+        if df4 is None or df4.empty:
+            if pair not in self._trend_data_warned:
+                self._trend_data_warned.add(pair)
+                logger.warning(
+                    f"{GRID_TAG} [{pair}] 趋势过滤已启用但 4h K 线数据不可用，"
+                    f"该交易对趋势过滤不生效，请检查数据下载与 informative_pairs 配置"
+                )
+            return False, ""
+
+        pause_thresh, resume_thresh, mode = self._get_dynamic_threshold(pair, current_time)
+
+        if mode == "zscore":
+            # Z-Score 模式（高波动币种）
+            zscore = self._get_4h_ret_6b_zscore(pair, current_time)
+
+            if self._is_short and zscore >= pause_thresh:
+                return True, f"4h涨跌幅Z-Score{zscore:.2f}超阈值{pause_thresh:.2f}（模式：{mode}），暂停加空"
+            if not self._is_short and zscore <= -pause_thresh:
+                return True, f"4h涨跌幅Z-Score{zscore:.2f}超阈值-{pause_thresh:.2f}（模式：{mode}），暂停加多"
+        else:
+            # 固定阈值或 ATR 模式
+            ret_6b = self._get_4h_ret_6b(pair, current_time)
+
+            if self._is_short and ret_6b >= pause_thresh:
+                return True, f"4h涨幅{ret_6b:.1f}%超阈值{pause_thresh:.1f}%（模式：{mode}），暂停加空"
+            if not self._is_short and ret_6b <= -pause_thresh:
+                return True, f"4h跌幅{ret_6b:.1f}%超阈值{pause_thresh:.1f}%（模式：{mode}），暂停加多"
+
+        # 多窗口动量（Tier1 快拉 / Tier2 慢阴涨）：与主模式 OR 取严，
+        # 覆盖 24h 动量的两个盲区——数小时逼空与日均个位数阴涨。
+        mw = self._multi_window_params()
+        checks = self._mw_checks(mw)
+        if checks:
+            wrets = self._get_4h_window_rets(pair, current_time)
+            for bars, thresh, label in checks:
+                ret = wrets.get(bars)
+                if ret is None:
+                    continue
+                adverse = ret if self._is_short else -ret
+                if adverse >= thresh:
+                    side = "加空" if self._is_short else "加多"
+                    return True, (
+                        f"{label}逆向波动{adverse:.1f}%超多窗口阈值{thresh:.1f}%，"
+                        f"暂停{side}（多窗口）"
+                    )
+
+        return False, ""
+
+    def _is_trend_settled(self, pair, current_time=None) -> bool:
+        """检查趋势是否和缓（所有启用指标均回落到复位阈值以下）"""
+        pause_thresh, resume_thresh, mode = self._get_dynamic_threshold(pair, current_time)
+
+        if mode == "zscore":
+            # Z-Score 模式
+            zscore = self._get_4h_ret_6b_zscore(pair, current_time)
+
+            if self._is_short:
+                settled = zscore < resume_thresh
+            else:
+                settled = zscore > -resume_thresh
+        else:
+            # 固定阈值或 ATR 模式
+            ret_6b = self._get_4h_ret_6b(pair, current_time)
+
+            if self._is_short:
+                settled = ret_6b < resume_thresh
+            else:
+                settled = ret_6b > -resume_thresh
+
+        if not settled:
+            return False
+
+        # 多窗口复位：所有启用窗口都须低于各自复位阈值（暂停阈值一半），
+        # 否则任一窗口仍处逆向高位时不得解除暂停。
+        mw = self._multi_window_params()
+        checks = self._mw_checks(mw)
+        if checks:
+            wrets = self._get_4h_window_rets(pair, current_time)
+            for bars, thresh, _label in checks:
+                ret = wrets.get(bars)
+                if ret is None:
+                    continue
+                adverse = ret if self._is_short else -ret
+                if adverse >= thresh * 0.5:
+                    return False
+        return True
+
+    # ============================================================
+    # EMA 小/中/大周期排列结构过滤（4h 已收盘 K 线，实盘回测同口径）
+    # ============================================================
+    def _ema_filter_enabled(self) -> bool:
+        # 完全耦合：结构层随趋势过滤总开关一并启用，不再单独看 ema_enable
+        return self._trend_filter_master_enabled()
+
+    def _ema_filter_params(self):
+        """返回 (fast, mid, slow, enter_bars, exit_bars, atr_buffer, max_block_hours)"""
+        g = self._grid_cfg()
+        tf = g.get("trend_filter") or {}
+        fast = max(2, self._cfg_int(tf, "ema_fast", 20))
+        mid = max(fast + 1, self._cfg_int(tf, "ema_mid", 50))
+        slow = max(mid + 1, self._cfg_int(tf, "ema_slow", 100))
+        enter = max(1, self._cfg_int(tf, "ema_enter_bars", 2))
+        exit_bars = max(1, self._cfg_int(tf, "ema_exit_bars", 2))
+        buffer = max(0.0, self._cfg_float(tf, "ema_exit_atr_buffer", 0.5))
+        max_hours = max(0.0, self._cfg_float(tf, "ema_max_block_hours", 72.0))
+        return fast, mid, slow, enter, exit_bars, buffer, max_hours
+
+    def _ema_stack_signal(self, pair, current_time=None):
+        """EMA 多周期排列信号。返回 dict 或 None（未启用/数据不足，fail-open）。
+
+        字段：
+          stack         最后一根已收盘 4h 的排列 'bull'/'bear'/'mixed'
+          adverse_enter 最近 enter_bars 根连续满足逆向排列（做空=bull / 做多=bear）
+          exit_ready    最近 exit_bars 根连续满足复位条件
+                        （做空：收盘 < EMA中轨 - buffer×ATR；做多镜像）
+          enter_bars    进入确认所需连续根数（日志用）
+          candle_ts     最后一根已收盘 4h 时间戳（状态迁移按 K 线绑定）
+        """
+        if not self._ema_filter_enabled():
+            return None
+        fast, mid, slow, enter_bars, exit_bars, buffer, _ = self._ema_filter_params()
+        df = self._get_4h_frame(pair, current_time)
+        k = max(enter_bars, exit_bars, 3)
+        if df is None or len(df) < slow + k + 2 or "close" not in df:
+            if pair not in self._ema_data_warned:
+                self._ema_data_warned.add(pair)
+                logger.warning(
+                    f"{GRID_TAG} [{pair}] EMA结构过滤已启用但 4h 数据不足"
+                    f"（需>{slow + k + 2} 根已收盘K线），该过滤暂不生效"
+                )
+            return None
+        try:
+            close = df["close"].astype(float)
+            ema_f = close.ewm(span=fast, adjust=False).mean()
+            ema_m = close.ewm(span=mid, adjust=False).mean()
+            ema_s = close.ewm(span=slow, adjust=False).mean()
+            high = df["high"].astype(float)
+            low = df["low"].astype(float)
+            tr = pd.concat(
+                [high - low, (high - close.shift()).abs(), (low - close.shift()).abs()],
+                axis=1,
+            ).max(axis=1)
+            atr = tr.rolling(14).mean()
+
+            f_t = ema_f.iloc[-k:]
+            m_t = ema_m.iloc[-k:]
+            s_t = ema_s.iloc[-k:]
+            c_t = close.iloc[-k:]
+            a_t = atr.iloc[-k:]
+
+            bull_rows = (f_t > m_t) & (m_t > s_t) & (c_t > f_t)
+            bear_rows = (f_t < m_t) & (m_t < s_t) & (c_t < f_t)
+            adverse_rows = bull_rows if self._is_short else bear_rows
+            if self._is_short:
+                exit_rows = c_t < (m_t - buffer * a_t)
+            else:
+                exit_rows = c_t > (m_t + buffer * a_t)
+
+            def _all_last(rows, n):
+                seg = rows.iloc[-n:]
+                return bool(seg.notna().all() and seg.all())
+
+            last_bull = bool(bull_rows.iloc[-1]) if len(bull_rows) else False
+            last_bear = bool(bear_rows.iloc[-1]) if len(bear_rows) else False
+            return {
+                "stack": "bull" if last_bull else ("bear" if last_bear else "mixed"),
+                "adverse_enter": _all_last(adverse_rows, enter_bars),
+                "exit_ready": _all_last(exit_rows, exit_bars),
+                "enter_bars": enter_bars,
+                "candle_ts": str(df["date"].iloc[-1]),
+            }
+        except Exception:
+            return None
+
+    def _update_ema_block(self, trade, current_time=None, current_rate=0.0) -> bool:
+        """EMA 结构过滤状态机，返回 True 表示当前应阻断加仓/重启。
+
+        - 进入：最近 enter_bars 根已收盘 4h 连续逆向排列 → 置位 ema_blocked
+        - 解除：最近 exit_bars 根连续收盘价越过 EMA中轨±ATR缓冲，
+                或阻断超过 ema_max_block_hours 强制复核；
+                解除瞬间按现价重锚加仓线（与趋势恢复同口径）
+        - 状态迁移按 candle_ts（最后一根已收盘 4h）绑定，同 K 线内不重复迁移；
+          解除后需先见到一根非逆向 K 线（ema_rearm）才允许再次阻断，防缠绕抖动；
+          减仓成交不复位本标志。
+        """
+        sig = self._ema_stack_signal(trade.pair, current_time)
+        if sig is None:
+            return self._get_bool(trade, "ema_blocked", False)
+        _, _, _, _, _, _, max_hours = self._ema_filter_params()
+        now_ts = current_time.timestamp() if current_time is not None else time.time()
+        blocked = self._get_bool(trade, "ema_blocked", False)
+
+        # 超时兜底：阻断超上限强制复核（同 K 线内也生效）
+        if blocked and max_hours > 0:
+            since = self._get_float(trade, "ema_blocked_since", 0.0)
+            if since > 0 and (now_ts - since) >= max_hours * 3600.0:
+                logger.info(
+                    f"{GRID_TAG} [{trade.pair}] EMA结构阻断超时{max_hours:.0f}h，强制复核"
+                )
+                self._set(trade, "ema_blocked", False)
+                self._set(trade, "ema_blocked_since", 0.0)
+                self._set(trade, "ema_rearm", False)
+                self._reanchor_add_lines_on_filter_release(trade, current_rate)
+                blocked = False
+
+        candle_key = str(sig.get("candle_ts") or "")
+        if candle_key and str(self._get(trade, "ema_last_candle", "")) == candle_key:
+            return blocked
+        self._set(trade, "ema_last_candle", candle_key)
+
+        if blocked:
+            if sig.get("exit_ready"):
+                logger.info(
+                    f"{GRID_TAG} [{trade.pair}] EMA结构过滤解除 | "
+                    f"收盘价连续{self._ema_filter_params()[4]}根收复EMA中轨±ATR缓冲"
+                )
+                self._set(trade, "ema_blocked", False)
+                self._set(trade, "ema_blocked_since", 0.0)
+                self._set(trade, "ema_rearm", False)
+                self._reanchor_add_lines_on_filter_release(trade, current_rate)
+                blocked = False
+        else:
+            adverse = bool(sig.get("adverse_enter"))
+            if not adverse:
+                self._set(trade, "ema_rearm", True)
+            elif self._get_bool(trade, "ema_rearm", True):
+                self._set(trade, "ema_blocked", True)
+                self._set(trade, "ema_blocked_since", now_ts)
+                stack_cn = "多头" if self._is_short else "空头"
+                side_cn = "空仓加仓/开仓" if self._is_short else "多仓加仓/开仓"
+                logger.warning(
+                    f"{GRID_TAG} [{trade.pair}] 4h EMA小中大周期呈{stack_cn}排列"
+                    f"（连续{sig.get('enter_bars')}根已收盘K线确认），阻断{side_cn}"
+                )
+                blocked = True
+        return blocked
+
+    # ============================================================
+    # 日线级趋势过滤（1d 已收盘 K 线，实盘回测同口径）
+    #   定位：EMA20/50 两线排列，捕捉数周级慢趋势（阴涨/阴跌），
+    #   与 4h 动量/EMA 排列互补——4h 层管"正在拉盘"，日线层管"趋势已确立"。
+    # ============================================================
+    def _daily_filter_enabled(self) -> bool:
+        # 完全耦合：日线结构层随趋势过滤总开关一并启用，不再单独看 daily_enable
+        return self._trend_filter_master_enabled()
+
+    def _daily_filter_params(self):
+        """返回 (fast, mid, enter_bars, exit_bars, atr_buffer, max_block_hours)"""
+        g = self._grid_cfg()
+        tf = g.get("trend_filter") or {}
+        fast = max(2, self._cfg_int(tf, "daily_ema_fast", 20))
+        mid = max(fast + 1, self._cfg_int(tf, "daily_ema_mid", 50))
+        enter = max(1, self._cfg_int(tf, "daily_enter_bars", 2))
+        exit_bars = max(1, self._cfg_int(tf, "daily_exit_bars", 2))
+        buffer = max(0.0, self._cfg_float(tf, "daily_exit_atr_buffer", 0.5))
+        max_hours = max(0.0, self._cfg_float(tf, "daily_max_block_hours", 0.0))
+        return fast, mid, enter, exit_bars, buffer, max_hours
+
+    def _daily_stack_signal(self, pair, current_time=None):
+        """日线 EMA 排列信号。返回 dict 或 None（未启用/数据不足，fail-open）。
+
+        字段与 _ema_stack_signal 同构：
+          stack         最后一根已收盘 1d 的排列 'bull'/'bear'/'mixed'
+                        （bull: EMA快>EMA中 且 close>EMA快；bear 镜像）
+          adverse_enter 最近 enter_bars 根连续满足逆向排列
+          exit_ready    最近 exit_bars 根连续满足复位条件
+                        （做空：收盘 < EMA中轨 - buffer×ATR；做多镜像）
+          enter_bars    进入确认所需连续根数（日志用）
+          candle_ts     最后一根已收盘 1d 时间戳（状态迁移按 K 线绑定）
+        """
+        if not self._daily_filter_enabled():
+            return None
+        fast, mid, enter_bars, exit_bars, buffer, _ = self._daily_filter_params()
+        df = self._get_1d_frame(pair, current_time)
+        k = max(enter_bars, exit_bars, 3)
+        if df is None or len(df) < mid + k + 2 or "close" not in df:
+            if pair not in self._daily_data_warned:
+                self._daily_data_warned.add(pair)
+                logger.warning(
+                    f"{GRID_TAG} [{pair}] 日线趋势过滤已启用但 1d 数据不足"
+                    f"（需>{mid + k + 2} 根已收盘K线），该过滤暂不生效"
+                )
+            return None
+        try:
+            close = df["close"].astype(float)
+            ema_f = close.ewm(span=fast, adjust=False).mean()
+            ema_m = close.ewm(span=mid, adjust=False).mean()
+            high = df["high"].astype(float)
+            low = df["low"].astype(float)
+            tr = pd.concat(
+                [high - low, (high - close.shift()).abs(), (low - close.shift()).abs()],
+                axis=1,
+            ).max(axis=1)
+            atr = tr.rolling(14).mean()
+
+            f_t = ema_f.iloc[-k:]
+            m_t = ema_m.iloc[-k:]
+            c_t = close.iloc[-k:]
+            a_t = atr.iloc[-k:]
+
+            bull_rows = (f_t > m_t) & (c_t > f_t)
+            bear_rows = (f_t < m_t) & (c_t < f_t)
+            adverse_rows = bull_rows if self._is_short else bear_rows
+            if self._is_short:
+                exit_rows = c_t < (m_t - buffer * a_t)
+            else:
+                exit_rows = c_t > (m_t + buffer * a_t)
+
+            def _all_last(rows, n):
+                seg = rows.iloc[-n:]
+                return bool(seg.notna().all() and seg.all())
+
+            last_bull = bool(bull_rows.iloc[-1]) if len(bull_rows) else False
+            last_bear = bool(bear_rows.iloc[-1]) if len(bear_rows) else False
+            return {
+                "stack": "bull" if last_bull else ("bear" if last_bear else "mixed"),
+                "adverse_enter": _all_last(adverse_rows, enter_bars),
+                "exit_ready": _all_last(exit_rows, exit_bars),
+                "enter_bars": enter_bars,
+                "candle_ts": str(df["date"].iloc[-1]),
+            }
+        except Exception:
+            return None
+
+    def _update_daily_block(self, trade, current_time=None, current_rate=0.0) -> bool:
+        """日线趋势过滤状态机，返回 True 表示当前应阻断加仓/重启。
+
+        与 _update_ema_block 同一模式，状态键独立（daily_*）：
+        - 进入：最近 enter_bars 根已收盘 1d 连续逆向排列 → 置位 daily_blocked
+        - 解除：最近 exit_bars 根连续收盘价越过 EMA中轨±ATR缓冲，
+                或阻断超过 daily_max_block_hours（0=不超时）强制复核；
+                解除瞬间按现价重锚加仓线（与趋势恢复同口径）
+        - 状态迁移按 candle_ts（最后一根已收盘 1d）绑定，同 K 线内不重复迁移；
+          解除后需先见到一根非逆向日 K（daily_rearm）才允许再次阻断；
+          减仓成交不复位本标志。
+        """
+        sig = self._daily_stack_signal(trade.pair, current_time)
+        if sig is None:
+            return self._get_bool(trade, "daily_blocked", False)
+        _, _, _, _, _, max_hours = self._daily_filter_params()
+        now_ts = current_time.timestamp() if current_time is not None else time.time()
+        blocked = self._get_bool(trade, "daily_blocked", False)
+
+        # 超时兜底：阻断超上限强制复核（同 K 线内也生效；0=不超时）
+        if blocked and max_hours > 0:
+            since = self._get_float(trade, "daily_blocked_since", 0.0)
+            if since > 0 and (now_ts - since) >= max_hours * 3600.0:
+                logger.info(
+                    f"{GRID_TAG} [{trade.pair}] 日线趋势阻断超时{max_hours:.0f}h，强制复核"
+                )
+                self._set(trade, "daily_blocked", False)
+                self._set(trade, "daily_blocked_since", 0.0)
+                self._set(trade, "daily_rearm", False)
+                self._reanchor_add_lines_on_filter_release(trade, current_rate)
+                blocked = False
+
+        candle_key = str(sig.get("candle_ts") or "")
+        if candle_key and str(self._get(trade, "daily_last_candle", "")) == candle_key:
+            return blocked
+        self._set(trade, "daily_last_candle", candle_key)
+
+        if blocked:
+            if sig.get("exit_ready"):
+                logger.info(
+                    f"{GRID_TAG} [{trade.pair}] 日线趋势过滤解除 | "
+                    f"收盘价连续{self._daily_filter_params()[3]}根收复EMA中轨±ATR缓冲"
+                )
+                self._set(trade, "daily_blocked", False)
+                self._set(trade, "daily_blocked_since", 0.0)
+                self._set(trade, "daily_rearm", False)
+                self._reanchor_add_lines_on_filter_release(trade, current_rate)
+                blocked = False
+        else:
+            adverse = bool(sig.get("adverse_enter"))
+            if not adverse:
+                self._set(trade, "daily_rearm", True)
+            elif self._get_bool(trade, "daily_rearm", True):
+                self._set(trade, "daily_blocked", True)
+                self._set(trade, "daily_blocked_since", now_ts)
+                stack_cn = "多头" if self._is_short else "空头"
+                side_cn = "空仓加仓/开仓" if self._is_short else "多仓加仓/开仓"
+                logger.warning(
+                    f"{GRID_TAG} [{trade.pair}] 日线EMA快中周期呈{stack_cn}排列"
+                    f"（连续{sig.get('enter_bars')}根已收盘日K确认），阻断{side_cn}"
+                )
+                blocked = True
+        return blocked
+
+    def _check_trend_resume_and_recalc(self, trade, current_rate, current_time=None) -> bool:
+        """检查趋势是否和缓，如果是则智能重算网格"""
+        if not self._is_trend_settled(trade.pair, current_time):
+            return False
+
+        # 检查价格是否明显偏离原区间
+        dyn_lower = self._get_float(trade, "grid_dyn_lower", 0.0)
+        dyn_upper = self._get_float(trade, "grid_dyn_upper", 0.0)
+
+        if dyn_lower > 0 and dyn_upper > 0:
+            # 如果价格仍在原区间内（5% 容差），仅更新加仓线，减仓线保持原位
+            if dyn_lower * 0.95 <= current_rate <= dyn_upper * 1.05:
+                logger.info(
+                    f"{GRID_TAG} 趋势和缓且价格仍在原区间内，仅更新加仓线 | "
+                    f"Pair={trade.pair} | Price={current_rate:.4f} | Range=[{dyn_lower:.4f}, {dyn_upper:.4f}]"
+                )
+                self._update_add_price_only(trade, current_rate)
+                return True
+
+        # 价格已偏离原区间，重算整个网格（加仓线 + 减仓线 + 区间）
+        logger.info(
+            f"{GRID_TAG} 趋势和缓且价格偏离原区间，重算整个网格 | "
+            f"Pair={trade.pair} | Price={current_rate:.4f} | OldRange=[{dyn_lower:.4f}, {dyn_upper:.4f}]"
+        )
+        self._recalc_grid_from_price(trade, current_rate)
+        return True
+
+    def _reanchor_add_lines_on_filter_release(self, trade, current_rate) -> None:
+        """EMA/日线过滤解除时重锚加仓线，与 _check_trend_resume_and_recalc 同口径。
+
+        价格仍在原区间（5% 容差）内仅平移加仓线；已偏离则整体重算网格。
+        防止阻断期间锚点陈旧导致解除瞬间按旧线立即追价加仓。
+        """
+        try:
+            rate = float(current_rate)
+        except (TypeError, ValueError):
+            return
+        if rate <= 0 or not np.isfinite(rate):
+            return
+        dyn_lower = self._get_float(trade, "grid_dyn_lower", 0.0)
+        dyn_upper = self._get_float(trade, "grid_dyn_upper", 0.0)
+        if (
+            dyn_lower > 0
+            and dyn_upper > 0
+            and dyn_lower * 0.95 <= rate <= dyn_upper * 1.05
+        ):
+            self._update_add_price_only(trade, rate)
+        else:
+            self._recalc_grid_from_price(trade, rate)
+
+    def _check_trend_resume(self, trade, current_rate, current_time=None) -> tuple[bool, str]:
+        """检查是否应恢复加仓（减仓优先 + 趋势和缓兜底）。
+
+        ★ 修复：恢复必须以「指标回落到复位阈值以下」为前提。
+        减仓成交只置 reduced_since_pause 标记，不再无条件复位——
+        否则上涨途中的正常回调减仓会不断拆掉暂停状态，过滤形同虚设。
+        """
+        if not self._is_trend_settled(trade.pair, current_time):
+            return False, ""
+
+        # 1. 减仓触发复位（趋势已和缓时最高优先级）
+        if self._get_bool(trade, "reduced_since_pause", False):
+            self._clear_trend_pause(trade)
+            return True, "减仓触发复位（趋势已和缓）"
+
+        # 2. 趋势和缓复位（需同时重算网格）
+        if self._check_trend_resume_and_recalc(trade, current_rate, current_time):
+            self._clear_trend_pause(trade)
+            return True, "趋势和缓复位并重算网格"
+
+        return False, ""
+
+    def _update_add_price_only(self, trade, current_rate):
+        """仅平移加仓线，保持减仓线/成交锚点不变。
+
+        这里不能写 grid_last_fill_price：它同时是减仓线的锚点，若在未成交时
+        把它改成当前价，止盈线会跟着价格一起移动，价格到线也永远不触发。
+        """
+        step = self._trade_grid_step(trade)
+        if step <= 0:
+            return
+
+        add_anchor = float(current_rate)
+        next_add = self._grid_next_add_price(trade, add_anchor, step)
+
+        self._set(trade, "grid_add_anchor_price", add_anchor)
+        self._set(trade, "grid_next_add_price", next_add)
+        logger.info(f"{GRID_TAG} 仅更新加仓线 | NextAdd={next_add:.4f}")
+
+    def _recalc_grid_from_price(self, trade, current_rate):
+        """趋势恢复后重算网格区间；不得伪造成交锚点或覆盖逐格止盈锚点。"""
+        g = self._grid_cfg()
+        step = self._trade_grid_step(trade)
+        if step <= 0:
+            return
+
+        # 基于当前价格重新计算区间（向两侧扩展）
+        count = self._cfg_int(g, "grid_count", 20)
+        new_lower = current_rate - step * (count // 2)
+        new_upper = current_rate + step * (count // 2)
+        self._set(trade, "grid_dyn_lower", new_lower)
+        self._set(trade, "grid_dyn_upper", new_upper)
+
+        positions = self._get_grid_positions(trade)
+        self._grid_anchor_price(trade, positions)
+        # 趋势恢复后加仓线允许围绕当前价重新起算（仅加仓侧），但绝不能
+        # 写入 grid_last_fill_price，也不能覆盖逐格减仓锚点。
+        add_anchor = float(current_rate) if current_rate > 0 else 0.0
+        if add_anchor > 0:
+            self._set(trade, "grid_add_anchor_price", add_anchor)
+
+        next_add = 0.0
+        if add_anchor > 0:
+            next_add = self._grid_next_add_price(trade, add_anchor, step)
+        next_reduce = self._next_slot_reduce_price(
+            trade, positions, step, lower=new_lower, upper=new_upper
+        )
+        if next_add > 0:
+            self._set(trade, "grid_next_add_price", next_add)
+        self._set(trade, "grid_next_reduce_price", next_reduce)
+
+        logger.info(
+            f"{GRID_TAG} 网格重算完成 | NewRange=[{new_lower:.4f}, {new_upper:.4f}] | "
+            f"NextAdd={next_add:.4f} | NextReduce={next_reduce:.4f}"
+        )
+
+    def _clear_trend_pause(self, trade):
+        """清除趋势暂停状态"""
+        self._set(trade, "trend_paused", False)
+        self._set(trade, "trend_paused_since", 0.0)
+        self._set(trade, "reduced_since_pause", False)
+
+    def _anchor_level_chains(self, anchor, step, lower, upper, add_step=None, reduce_anchor=None, reduce_pct=0.0):
+        """从锚点向两侧生成预期加/减仓价位链（限制在动态区间内，最多 count+2 条）。
+        add_step 为加仓侧动态步长，缺省回退 step。
+        reduce_anchor 为减仓侧独立锚点；缺省与加仓锚点相同。
+        reduce_pct > 0 时减仓链按锚点百分比复利展开，否则按 step 展开。"""
+        if add_step is None or add_step <= 0 or not np.isfinite(add_step):
+            add_step = step
+        if reduce_anchor is None or reduce_anchor <= 0 or not np.isfinite(reduce_anchor):
+            reduce_anchor = anchor
+        try:
+            reduce_pct = float(reduce_pct or 0.0)
+        except (TypeError, ValueError):
+            reduce_pct = 0.0
+        count = self._cfg_int(self._grid_cfg(), "grid_count", 20)
+        lo = lower if lower and lower > 0 else 0.0
+        hi = upper if upper and upper > 0 else float("inf")
+        add_levels, reduce_levels = [], []
+        if self._is_short:
+            p = anchor + add_step
+            while p <= hi and len(add_levels) < count + 2:
+                add_levels.append(p)
+                p += add_step
+        else:
+            p = anchor - add_step
+            while p >= lo and len(add_levels) < count + 2:
+                add_levels.append(p)
+                p -= add_step
+
+        if reduce_pct > 0:
+            p = reduce_anchor
+            while len(reduce_levels) < count + 2:
+                distance = p * reduce_pct / 100.0
+                if distance <= 0 or not np.isfinite(distance):
+                    break
+                p = p - distance if self._is_short else p + distance
+                if self._is_short and p < lo:
+                    break
+                if not self._is_short and p > hi:
+                    break
+                reduce_levels.append(p)
+        elif self._is_short:
+            p = reduce_anchor - step
+            while p >= lo and len(reduce_levels) < count + 2:
+                reduce_levels.append(p)
+                p -= step
+        else:
+            p = reduce_anchor + step
+            while p <= hi and len(reduce_levels) < count + 2:
+                reduce_levels.append(p)
+                p += step
+        return (
+            sorted(round(v, 8) for v in add_levels),
+            sorted(round(v, 8) for v in reduce_levels),
+        )
+
+    def _select_lifo_reduce_slots(self, positions):
+        """只返回最近加仓格，并按该格的全部剩余数量减仓。"""
+        items = []
+        for k, v in (positions or {}).items():
+            if not isinstance(v, dict):
+                continue
+            try:
+                idx = int(k)
+            except (TypeError, ValueError):
+                continue
+            try:
+                entry = float(v.get("entry", 0.0) or 0.0)
+                qty = float(v.get("qty", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if entry > 0 and qty > 0 and np.isfinite(entry) and np.isfinite(qty):
+                items.append((idx, entry, v, qty))
+        items.sort(key=lambda x: x[0], reverse=True)
+        if not items:
+            return []
+        idx, entry, slot, _ = items[0]
+        return [(idx, entry, slot)]
+
+    def _runtime_action_levels(self, trade, lower: float, upper: float) -> dict:
+        levels = self._grid_anchor_levels(trade, lower, upper)
+        if not levels:
+            return {"add_levels": [], "reduce_levels": []}
+        anchor, step, _, _ = levels
+        add_anchor = self._get_float(trade, "grid_add_anchor_price", 0.0)
+        if add_anchor <= 0 or not np.isfinite(add_anchor):
+            add_anchor = anchor
+        add_base_step = self._grid_step_at_price(lower, upper, add_anchor)
+        if add_base_step <= 0:
+            add_base_step = step
+        add_step = add_base_step * self._grid_add_step_mult(trade)
+        lo = lower if lower > 0 else 0.0
+        hi = upper if upper > 0 else float("inf")
+        add_levels, fallback_reduce_levels = self._anchor_level_chains(
+            add_anchor, step, lower, upper, add_step=add_step,
+        )
+        positions = self._get_grid_positions(trade)
+        slot_targets = self._grid_slot_reduce_targets(
+            trade, positions, step, lower=lower, upper=upper
+        )
+        reduce_levels = sorted({round(v, 8) for v in slot_targets.values()})
+        if not reduce_levels:
+            reduce_levels = fallback_reduce_levels
+        return {
+            "add_levels": add_levels,
+            "reduce_levels": reduce_levels,
+        }
+
+    def _apply_reduce_anchor_update(self, trade, filled_price, positions_after,
+                                    lower, upper):
+        """真实减仓成交后统一更新加仓/减仓锚点。
+
+        - 减仓锚点始终 = 下一剩余格 entry（逐格止盈，不能改成成交价）；
+        - classic/scalping：加仓锚点 = 减仓成交价（交易所式回补，防真空带）；
+        - follow：加仓锚点 = 下一剩余格 entry；若会立即触发补加，则回退到成交价。
+        模式切换时的存量持仓迁移由 _sync_grid_mode_anchor 在下一次策略调整处理。
+        """
+        positions_after = positions_after or {}
+        _, reduce_anchor = self._newest_grid_slot(positions_after)
+        mode = self._grid_mode()
+        step_rt = self._get_grid_step_for_bounds(lower, upper)
+        add_anchor = 0.0
+
+        if positions_after and reduce_anchor > 0 and filled_price > 0:
+            if mode == "follow":
+                add_base = self._grid_step_at_price(lower, upper, reduce_anchor) or step_rt
+                candidate = self._grid_next_add_price(trade, reduce_anchor, add_base)
+                would_immediate_add = (
+                        (not self._is_short and candidate >= filled_price)
+                        or (self._is_short and candidate <= filled_price)
+                )
+                add_anchor = filled_price if would_immediate_add else reduce_anchor
+            else:
+                # classic / scalping：卖后按成交价回补，等价于“下一格在成交价外一格”
+                add_anchor = filled_price
+
+        self._set(trade, "grid_last_fill_price", filled_price)
+        self._set(trade, "grid_reduce_anchor_price", reduce_anchor)
+        self._set(trade, "grid_add_anchor_price", add_anchor)
+
+        next_add_rt = 0.0
+        next_reduce_rt = 0.0
+        if add_anchor > 0 and step_rt > 0:
+            add_base = self._grid_step_at_price(lower, upper, add_anchor) or step_rt
+            next_add_rt = self._grid_next_add_price(trade, add_anchor, add_base)
+        if reduce_anchor > 0:
+            reduce_base = self._grid_step_at_price(lower, upper, reduce_anchor) or step_rt
+            next_reduce_rt = self._grid_next_reduce_price(
+                trade, reduce_anchor, reduce_base
+            )
+        self._set(trade, "grid_next_add_price", next_add_rt)
+        self._set(trade, "grid_next_reduce_price", next_reduce_rt)
+        self._set(trade, "grid_mode_applied", mode)
+        self._set_bot_grid_runtime(
+            lower,
+            upper,
+            pair=trade.pair,
+            last_fill_price=filled_price,
+            add_anchor_price=add_anchor,
+            reduce_anchor_price=reduce_anchor,
+            fill_token=f"{int(time.time())}:{getattr(trade, 'id', '')}",
+            next_add_price=next_add_rt,
+            next_reduce_price=next_reduce_rt,
+            **self._runtime_action_levels(trade, lower, upper),
+        )
+        logger.info(
+            f"{GRID_TAG} 减仓后锚点更新 | mode={mode} | filled={filled_price:.4f} | "
+            f"add_anchor={add_anchor:.4f} | reduce_anchor={reduce_anchor:.4f}"
+        )
+        return add_anchor, reduce_anchor, next_add_rt, next_reduce_rt
+
+    def _sync_grid_mode_anchor(self, trade, positions, executable_price,
+                               lower, upper, step=None):
+        """现有持仓的模式迁移：仅在新模式首次生效时调整加仓锚点。
+
+        - classic/scalping：优先用最近真实成交价作为回补锚点；
+        - follow：优先用最新剩余格 entry；
+        - 若新加仓线已经越过当前价（会立即补加），回退到当前价重新起算，
+          避免模式切换瞬间产生补加订单；
+        - 减仓锚点始终是下一剩余格 entry；不改止盈口径。
+        """
+        mode = self._grid_mode()
+        applied = str(self._get(trade, "grid_mode_applied", "") or "")
+        if applied == mode:
+            return
+        if not positions:
+            self._set(trade, "grid_mode_applied", mode)
+            return
+
+        step_rt = step or self._get_grid_step_for_bounds(lower, upper)
+        _, reduce_anchor = self._newest_grid_slot(positions)
+        if reduce_anchor <= 0:
+            self._set(trade, "grid_mode_applied", mode)
+            return
+
+        if mode == "follow":
+            add_anchor = reduce_anchor
+        else:
+            add_anchor = self._get_float(trade, "grid_last_fill_price", 0.0)
+            if add_anchor <= 0 or not np.isfinite(add_anchor):
+                add_anchor = reduce_anchor
+            else:
+                # 旧版本的 last_fill 可能被趋势重算写成过虚构成交价；
+                # 只在它仍落在当前持仓价格带附近时才作为迁移锚点。
+                entries = []
+                for slot in positions.values():
+                    if not isinstance(slot, dict):
+                        continue
+                    try:
+                        entry = float(slot.get("entry", 0.0) or 0.0)
+                    except (TypeError, ValueError):
+                        continue
+                    if entry > 0 and np.isfinite(entry):
+                        entries.append(entry)
+                if entries:
+                    lo, hi = min(entries), max(entries)
+                    tolerance = max((step_rt or 0.0) * 2.0, hi * 0.01)
+                    if add_anchor < lo - tolerance or add_anchor > hi + tolerance:
+                        add_anchor = reduce_anchor
+
+        add_base = self._grid_step_at_price(lower, upper, add_anchor) or step_rt
+        candidate_add = self._grid_next_add_price(trade, add_anchor, add_base)
+        if executable_price > 0:
+            would_immediate_add = (
+                    (not self._is_short and candidate_add >= executable_price)
+                    or (self._is_short and candidate_add <= executable_price)
+            )
+            if would_immediate_add:
+                add_anchor = float(executable_price)
+                add_base = self._grid_step_at_price(lower, upper, add_anchor) or step_rt
+
+        next_add = 0.0
+        if add_anchor > 0 and step_rt > 0:
+            next_add = self._grid_next_add_price(trade, add_anchor, add_base)
+        reduce_base = self._grid_step_at_price(lower, upper, reduce_anchor) or step_rt
+        next_reduce = self._grid_next_reduce_price(trade, reduce_anchor, reduce_base)
+
+        self._set(trade, "grid_add_anchor_price", add_anchor)
+        self._set(trade, "grid_reduce_anchor_price", reduce_anchor)
+        self._set(trade, "grid_next_add_price", next_add)
+        self._set(trade, "grid_next_reduce_price", next_reduce)
+        self._set(trade, "grid_mode_applied", mode)
+        self._set_bot_grid_runtime(
+            lower,
+            upper,
+            pair=trade.pair,
+            last_fill_price=self._get_float(trade, "grid_last_fill_price", 0.0),
+            add_anchor_price=add_anchor,
+            reduce_anchor_price=reduce_anchor,
+            fill_token=f"mode_{mode}_{int(time.time())}",
+            next_add_price=next_add,
+            next_reduce_price=next_reduce,
+            **self._runtime_action_levels(trade, lower, upper),
+        )
+        logger.info(
+            f"{GRID_TAG} 现有持仓模式迁移 | mode={mode} | add_anchor={add_anchor:.4f} | "
+            f"reduce_anchor={reduce_anchor:.4f} | next_add={next_add:.4f} | next_reduce={next_reduce:.4f}"
+        )
+
+    # ============================================================
+    # 保证金占用风控（单交易对 / 全部持仓）
+    # ============================================================
+
+    def _grid_pair_allocated_capital(self, trade=None) -> float:
+        """单交易对固定分配资金（不受当前可用余额影响）。
+
+        用途：单币比例止盈的分母。必须与实盘/回测、多空两侧保持一致，
+        因此只读取静态配置，不调用 _calc_grid_amount（该函数会被可用余额压缩）。
+        优先级：
+        1) amount_per_grid > 0 且按金额模式：amount_per_grid × grid_count
+        2) 配置中的固定每格 stake_amount × grid_count（scanner 已在上游按
+           capital / max_open_trades 拆分）
+        3) dry_run_wallet / max_open_trades（同一份配置，实盘回测一致）
+        """
+        g = self._grid_cfg()
+        grid_count = max(1, self._cfg_int(g, "grid_count", 20))
+        try:
+            amount_per_grid = float(g.get("amount_per_grid", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            amount_per_grid = 0.0
+        if amount_per_grid > 0 and self._amount_mode() == "amount":
+            return amount_per_grid * grid_count
+
+        try:
+            stake = float((self.config or {}).get("stake_amount", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            stake = 0.0
+        if stake > 0 and np.isfinite(stake):
+            return stake * grid_count
+
+        try:
+            wallet = float((self.config or {}).get("dry_run_wallet", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            wallet = 0.0
+        try:
+            max_open = int((self.config or {}).get("max_open_trades", 1) or 1)
+        except (TypeError, ValueError):
+            max_open = 1
+        if wallet > 0 and np.isfinite(wallet):
+            return wallet / max(1, max_open)
+        return 0.0
+
+    def _grid_allocated_funds(self) -> float:
+        """占用率分母：机器人可用资金，取「配置分配资金 dry_run_wallet」与
+        「当前钱包净值」的较小值——
+        - 亏损后净值下降 → 上限随净值收紧，防止按初始资金虚高额度继续加仓；
+        - 盈利或多 bot 共用交易所账户时不超过配置的分配资金，避免分母被账户总额撑大；
+        - 钱包数据不可用（启动初期/异常）时回退配置资金。
+        实盘读真实钱包、回测读模拟钱包，同一函数同一口径。"""
+        try:
+            v = float((self.config or {}).get("dry_run_wallet", 0) or 0)
+            if not np.isfinite(v) or v <= 0:
+                v = 0.0
+        except Exception:
+            v = 0.0
+        try:
+            equity = self._collateral_total()
+        except Exception:
+            equity = 0.0
+        if equity > 0 and np.isfinite(equity):
+            return min(v, equity) if v > 0 else equity
+        return v
+
+    # ============================================================
+    # 弹性仓位（僵尸仓位派生扩张槽位）
+    #   有效最大持仓 = 基础上限 + min(僵尸数, 扩张上限)
+    #   硬上限 = 基础上限 + 扩张上限（由后端写入 config.max_open_trades）
+    #   扩张仅放宽新开仓闸门，不强平既有持仓；平仓后有效上限自然回落
+    # ============================================================
+
+    # 弹性仓位扫描分数门槛：扩张槽位仅对扫描分数 >= 该值的候选开放（固定值，前端不暴露）
+    _ELASTIC_SCORE_MIN = 60.0
+
+    def _elastic_slots_cfg(self) -> dict | None:
+        g = self._grid_cfg()
+        es = g.get("elastic_slots") if isinstance(g, dict) else None
+        if not isinstance(es, dict) or not bool(es.get("enable", False)):
+            return None
+
+        def _f(key, default):
+            try:
+                v = float(es.get(key, default))
+                return v if np.isfinite(v) else default
+            except (TypeError, ValueError):
+                return default
+
+        base = 0
+        try:
+            base = int(float(es.get("base_max_open", 0) or 0))
+        except (TypeError, ValueError):
+            base = 0
+        if base <= 0:
+            try:
+                hard = int((self.config or {}).get("max_open_trades", 1) or 1)
+            except Exception:
+                hard = 1
+            base = max(1, hard - int(_f("max_expand", 2)))
+
+        return {
+            "base": int(base),
+            "max_expand": max(0, int(_f("max_expand", 2))),
+            "zombie_idle_hours": max(1.0, _f("zombie_idle_hours", 168.0)),
+        }
+
+    def _elastic_pair_price(self, pair, current_time=None) -> float:
+        try:
+            p = self._get_current_price(pair, current_time)
+            p = float(p)
+            return p if np.isfinite(p) and p > 0 else 0.0
+        except Exception:
+            return 0.0
+
+    def _elastic_zombie_count(self, current_time=None) -> int:
+        """统计僵尸仓位数：距 last_fill_time > zombie_idle_hours，
+        且（浮亏中 或 处于 趋势/EMA 阻断状态）。"""
+        cfg = self._elastic_slots_cfg()
+        if not cfg:
+            return 0
+        try:
+            trades = list(Trade.get_open_trades())
+        except Exception:
+            return 0
+        try:
+            now_ts = (
+                float(pd.Timestamp(current_time).timestamp())
+                if current_time is not None
+                else time.time()
+            )
+        except Exception:
+            now_ts = time.time()
+        idle_s = cfg["zombie_idle_hours"] * 3600.0
+        count = 0
+        for trade in trades:
+            try:
+                opened = getattr(trade, "open_date_utc", None) or getattr(trade, "open_date", None)
+                if opened is None:
+                    continue
+                open_ts = float(pd.Timestamp(opened).timestamp())
+            except Exception:
+                continue
+            last_fill = self._get_int(trade, "last_fill_time", 0)
+            if not last_fill or last_fill <= 0:
+                last_fill = int(open_ts)
+            if now_ts - float(last_fill) < idle_s:
+                continue
+            blocked = (
+                self._get_bool(trade, "trend_paused", False)
+                or self._get_bool(trade, "ema_blocked", False)
+                or self._get_bool(trade, "daily_blocked", False)
+            )
+            is_zombie = bool(blocked)
+            if not is_zombie:
+                price = self._elastic_pair_price(getattr(trade, "pair", ""), current_time)
+                if price > 0:
+                    try:
+                        is_zombie = self._grid_unrealized_usdt(trade, price) < 0
+                    except Exception:
+                        is_zombie = False
+            if is_zombie:
+                count += 1
+        return count
+
+    def _max_open_cap_effective(self, current_time=None) -> int:
+        """有效最大持仓数 = 基础上限 + min(僵尸数, 扩张上限)，并受硬上限钳制。"""
+        cfg = self._elastic_slots_cfg()
+        if not cfg:
+            return super()._max_open_cap_effective(current_time)
+        zombies = self._elastic_zombie_count(current_time)
+        hard = cfg["base"] + cfg["max_expand"]
+        return max(1, min(hard, cfg["base"] + min(zombies, cfg["max_expand"])))
+
+    def _elastic_candidate_score(self, pair: str):
+        """扫描分数（仅回测累积模式有分数）；无分数返回 None（放行，由白名单/趋势闸门把关）。"""
+        scores = getattr(self, "_historical_universe_scores", None)
+        if not isinstance(scores, dict):
+            return None
+        v = scores.get(pair)
+        try:
+            if v is None:
+                return None
+            f = float(v)
+            return f if np.isfinite(f) else None
+        except (TypeError, ValueError):
+            return None
+
+    def _elastic_slot_state(self, pair, current_time) -> str:
+        """返回 'normal' | 'expand' | 'blocked'。
+
+        - normal ：未占满基础上限，走基础名额（不受扩张约束）
+        - expand ：已占满基础上限，但满足扩张条件（扫描分数 ≥ 阈值），可占用扩张槽位
+        - blocked：已占满有效上限，或扫描分数不满足
+        """
+        cfg = self._elastic_slots_cfg()
+        if not cfg:
+            return "normal"
+        try:
+            open_count = len(Trade.get_open_trades())
+        except Exception:
+            open_count = 0
+        if open_count < cfg["base"]:
+            return "normal"
+
+        zombies = self._elastic_zombie_count(current_time)
+        effective = cfg["base"] + min(zombies, cfg["max_expand"])
+        if open_count >= effective:
+            logger.info(
+                f"{GRID_TAG} [{pair}] 弹性仓位拦截：open={open_count} >= 有效上限 {effective}"
+                f"（基础 {cfg['base']} + 僵尸 {zombies}/{cfg['max_expand']}）"
+            )
+            return "blocked"
+
+        # 全部持仓占用率由 confirm_trade_entry 前置的 _grid_margin_limit_block 兜底：
+        # 占用超过「全部持仓占用率」上限时，新开仓（含扩张槽位）会在前置闸门被拦截。
+
+        # 扫描模式：候选分数门槛（分数不可得时不拦截，交给白名单/趋势闸门）
+        score = self._elastic_candidate_score(pair)
+        if score is not None and score < self._ELASTIC_SCORE_MIN:
+            logger.info(
+                f"{GRID_TAG} [{pair}] 弹性槽位扩张被分数拦截：score={score:.1f} < {self._ELASTIC_SCORE_MIN:.1f}"
+            )
+            return "blocked"
+
+        logger.info(
+            f"{GRID_TAG} [{pair}] 弹性槽位扩张通过：open={open_count} 僵尸={zombies} "
+            f"有效上限={cfg['base'] + min(zombies, cfg['max_expand'])} score={score if score is not None else 'n/a'}"
+        )
+        return "expand"
+
+    def _trade_margin_usdt(self, trade, price=None) -> float:
+        """单个交易的保证金占用（USDT）。优先用 freqtrade 维护的 stake_amount，
+        缺失时按 名义价值/杠杆 估算。"""
+        try:
+            stake = float(getattr(trade, "stake_amount", 0) or 0)
+            if stake > 0 and np.isfinite(stake):
+                return stake
+        except Exception:
+            pass
+        try:
+            qty = abs(float(getattr(trade, "amount", 0) or 0))
+            lev = float(getattr(trade, "leverage", 1.0) or 1.0)
+            if lev <= 0 or not np.isfinite(lev):
+                lev = 1.0
+            p = float(price or getattr(trade, "open_rate", 0.0) or 0.0)
+            if qty > 0 and p > 0:
+                return (qty * p) / lev
+        except Exception:
+            pass
+        return 0.0
+
+    def _grid_margin_usage(self, trade=None, price=0.0):
+        """返回 (pair_margin, total_margin)：本交易对与本进程全部持仓的保证金占用（USDT）。"""
+        pair_margin = 0.0
+        total_margin = 0.0
+        try:
+            open_trades = list(Trade.get_trades_proxy(is_open=True))
+        except Exception:
+            open_trades = []
+        seen = False
+        for t in open_trades:
+            is_target = trade is not None and getattr(t, "id", None) == getattr(trade, "id", None)
+            m = self._trade_margin_usdt(t, float(price) if is_target else None)
+            total_margin += m
+            if is_target:
+                pair_margin = m
+                seen = True
+        if trade is not None and not seen:
+            pair_margin = self._trade_margin_usdt(trade, price)
+            total_margin += pair_margin
+        return pair_margin, total_margin
+
+    def _grid_margin_limit_block(self, pair, trade=None, price=0.0, additional_margin=0.0) -> bool:
+        """保证金占用风控：单交易对 / 全部持仓占用率超限时返回 True（禁止加仓/开新仓）。
+        所有数据均来自本地账本与钱包缓存，不产生交易所请求（避免限频压力）；
+        日志仅在命中集合变化时输出，防止每根 K 线刷屏。"""
+        g = self._grid_cfg()
+        pair_en = bool(g.get("pair_margin_limit_enable", False))
+        # 全部持仓占用率以显式开关为准，不再隐式依赖 smart_range_mode/hedge_mode：
+        # 实盘每个 bot 是独立进程，只能统计本进程持仓（对冲两腿各自计量）；
+        # 手动单币模式下与单对限制口径重叠但无害。
+        total_en = bool(g.get("total_margin_limit_enable", False))
+        key = pair or (getattr(trade, "pair", "") or "")
+        if not (pair_en or total_en):
+            self._margin_limit_active.pop(key, None)
+            return False
+
+        allocated = self._grid_allocated_funds()
+        if allocated <= 0:
+            return False
+
+        try:
+            pair_ratio = float(g.get("pair_margin_ratio", 10.0) or 0.0)
+        except Exception:
+            pair_ratio = 10.0
+        pair_ratio = max(0.0, pair_ratio)
+
+        try:
+            total_ratio = float(g.get("total_margin_ratio", 0.0) or 0.0)
+        except Exception:
+            total_ratio = 0.0
+        if total_ratio <= 0:
+            # 兜底自动值 = 单交易对占用率 × 最大持仓数（并发持仓/交易对数）
+            try:
+                max_pos = int((self.config or {}).get("max_open_trades", 0) or 0)
+            except Exception:
+                max_pos = 0
+            if max_pos <= 0:
+                max_pos = self._cfg_int(g, "max_open_grids", 0)
+            if max_pos <= 0:
+                max_pos = self._cfg_int(g, "grid_count", 20)
+            total_ratio = pair_ratio * max(1, max_pos)
+
+        pair_margin, total_margin = self._grid_margin_usage(trade, price)
+
+        hits = []
+        pair_limit = allocated * pair_ratio / 100.0
+        total_limit = allocated * total_ratio / 100.0
+        if pair_en and pair_ratio > 0 and pair_margin + additional_margin >= pair_limit:
+            hits.append("pair")
+        if total_en and total_ratio > 0 and total_margin + additional_margin >= total_limit:
+            hits.append("total")
+
+        # 限频日志：仅在命中集合变化时输出
+        prev = self._margin_limit_active.get(key, set())
+        cur = set(hits)
+        for kind in sorted(prev - cur):
+            logger.info(f"{GRID_TAG} [{key}] 保证金占用{kind}限制已恢复 | 可继续加仓")
+        for kind in sorted(cur - prev):
+            if kind == "pair":
+                logger.warning(
+                    f"{GRID_TAG} [{key}] 单交易对保证金占用超限，停止加仓 | "
+                    f"占用={pair_margin:.2f} USDT >= 上限={pair_limit:.2f} "
+                    f"(可用资金={allocated:.2f} × {pair_ratio:.1f}%)"
+                )
+            else:
+                logger.warning(
+                    f"{GRID_TAG} [{key}] 全部持仓保证金占用超限，停止加仓 | "
+                    f"占用={total_margin:.2f} USDT >= 上限={total_limit:.2f} "
+                    f"(可用资金={allocated:.2f} × {total_ratio:.1f}%)"
+                )
+        if cur:
+            self._margin_limit_active[key] = cur
+        else:
+            self._margin_limit_active.pop(key, None)
+        return bool(cur)
+
+    def populate_indicators(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
+        dataframe = super().populate_indicators(dataframe, metadata)
+        if self._is_backtesting() and self._smart_range_days():
+            if (
+                    "grid_lower_1d" in dataframe.columns
+                    and "grid_upper_1d" in dataframe.columns
+            ):
+                return dataframe
+            partial = [
+                col for col in ("grid_lower_1d", "grid_upper_1d")
+                if col in dataframe.columns
+            ]
+            if partial:
+                dataframe = dataframe.drop(columns=partial)
+            pair = metadata.get("pair")
+            daily = self.dp.get_pair_dataframe(pair=pair, timeframe="1d")
+            days = self._smart_range_days()
+            if daily is not None and not daily.empty:
+                daily = daily[["date", "low", "high"]].copy()
+                daily["grid_lower"] = daily["low"].rolling(
+                    window=days, min_periods=days
+                ).min() * 0.99
+                daily["grid_upper"] = daily["high"].rolling(
+                    window=days, min_periods=days
+                ).max() * 1.01
+                dataframe = merge_informative_pair(
+                    dataframe,
+                    daily[["date", "grid_lower", "grid_upper"]],
+                    self.timeframe,
+                    "1d",
+                    ffill=True,
+                )
+        return dataframe
+
+    # ★ 统一止盈口径：tp_per_grid_pct > 0 用锚点百分比，否则用网格步长
+    def _grid_reduce_distance(self, trade, anchor_price: float, step: float | None = None) -> float:
+        """返回下一次减仓距离（价格差）。薄封装纯函数 pure_grid_reduce_distance。
+
+        唯一口径：tp_pct>0 时 = 该格 entry × 百分比，否则 = 网格步长。
+        step 未给时按 trade/全局网格步长回退（类侧解析后传入纯函数）。
+        """
+        try:
+            anchor = float(anchor_price)
+        except (TypeError, ValueError):
+            return 0.0
+        if anchor <= 0 or not np.isfinite(anchor):
+            return 0.0
+        tp_pct = self._effective_tp_pct()
+        if tp_pct > 0:
+            return pure_grid_reduce_distance(anchor, step, tp_pct)
+        if step is None or step <= 0 or not np.isfinite(step):
+            step = self._trade_grid_step(trade) if trade is not None else self._get_grid_step()
+        return pure_grid_reduce_distance(anchor, step, tp_pct)
+
+    def _grid_next_reduce_price(self, trade, anchor_price: float, step: float | None = None) -> float:
+        """减仓触发价 = 锚点 ∓ 统一止盈距离（空头向下、多头向上）。
+        薄封装：步长回退由 _grid_reduce_distance 解析，方向化由纯函数完成。"""
+        distance = self._grid_reduce_distance(trade, anchor_price, step)
+        if distance <= 0:
+            return 0.0
+        if self._is_short:
+            return float(anchor_price) - distance
+        return float(anchor_price) + distance
+
+    def _grid_slot_reduce_targets(self, trade, positions, step: float | None = None,
+                                  lower=None, upper=None) -> dict:
+        """每个持仓格独立止盈价：{idx: target_price}，与多空/回测口径统一。
+        等比网格按该格 entry 计算动态步长，避免用最低格步长近似所有格位。"""
+        targets = {}
+        for k, v in (positions or {}).items():
+            if not isinstance(v, dict):
+                continue
+            try:
+                idx = int(k)
+                entry = float(v.get("entry", 0.0) or 0.0)
+                qty = float(v.get("qty", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if entry <= 0 or qty <= 0 or not np.isfinite(entry):
+                continue
+            slot_step = step
+            if lower is not None and upper is not None and lower > 0 and upper > lower:
+                dynamic_step = self._grid_step_at_price(lower, upper, entry)
+                if dynamic_step > 0:
+                    slot_step = dynamic_step
+            target = self._grid_next_reduce_price(trade, entry, slot_step)
+            if target > 0 and np.isfinite(target):
+                targets[idx] = target
+        return targets
+
+    def _next_slot_reduce_price(self, trade, positions, step: float | None = None,
+                                lower=None, upper=None) -> float:
+        """下次减仓价 = 最新剩余格自己的止盈价（无持仓格时返回 0）。"""
+        targets = self._grid_slot_reduce_targets(
+            trade, positions, step, lower=lower, upper=upper
+        )
+        if not targets:
+            return 0.0
+        return float(targets[max(targets.keys())])
+
+    # ============================================================
+    # 超时释放一格（grid.time_stop）：长时间无成交时，按排序规则
+    # 选出一格浮亏格，注入常规减仓链路（grid_reduce_multi），
+    # 复用 pending_reduce / 可成交性校验 / 分格已实现盈亏记账。
+    # 释放成交会刷新 last_fill_time，天然实现"再超时再释放一格"。
+    # ============================================================
+
+    def _grid_time_stop_cfg(self) -> dict:
+        """解析 grid.time_stop 配置；未启用或参数非法时返回 {}。"""
+        g = self._grid_cfg()
+        ts = g.get("time_stop", {}) if isinstance(g, dict) else {}
+        if not isinstance(ts, dict) or not bool(ts.get("enable", False)):
+            return {}
+        try:
+            hours = float(ts.get("timeout_hours", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            hours = 0.0
+        if hours <= 0 or not np.isfinite(hours):
+            return {}
+        rule = str(ts.get("slot_rule", "oldest") or "oldest").strip().lower()
+        if rule not in ("max_loss", "oldest"):
+            rule = "oldest"
+        return {"timeout_hours": hours, "slot_rule": rule}
+
+    def _grid_timeout_release_slot(self, trade, positions, rate: float, current_time):
+        """长时间无成交时选出一格释放；返回 (idx, entry, slot) 或 None。
+
+        触发：距 last_fill_time（缺失回退 open_date_utc）>= timeout_hours。
+        候选：仅浮亏格（分格口径 unrealized<0，公式同 _grid_unrealized_usdt），
+        且排除已 deferred 的格位（单格不可成交时反复选中只会空转）。
+        排序：max_loss = 浮亏额最大优先、同额取最老(idx 最小=最早成交)；
+              oldest  = 最老优先。
+        """
+        if rate <= 0 or not np.isfinite(rate) or not positions or current_time is None:
+            return None
+        ts_cfg = self._grid_time_stop_cfg()
+        if not ts_cfg:
+            return None
+        last_fill = self._get_int(trade, "last_fill_time", 0)
+        if last_fill <= 0:
+            try:
+                last_fill = int(trade.open_date_utc.timestamp())
+            except Exception:
+                last_fill = 0
+        if last_fill <= 0:
+            return None
+        elapsed_hours = (current_time.timestamp() - last_fill) / 3600.0
+        if elapsed_hours < ts_cfg["timeout_hours"]:
+            return None
+
+        deferred_idxs = set()
+        raw_deferred = self._get(trade, "grid_deferred_reduce", [])
+        if isinstance(raw_deferred, str):
+            try:
+                raw_deferred = json.loads(raw_deferred)
+            except (TypeError, ValueError):
+                raw_deferred = []
+        try:
+            deferred_idxs = {int(x) for x in (raw_deferred or [])}
+        except (TypeError, ValueError):
+            deferred_idxs = set()
+
+        fee_rate = float(getattr(trade, "fee_close", 0.0005) or 0.0005) + float(
+            getattr(trade, "fee_open", 0.0005) or 0.0005
+        )
+        half_fee = fee_rate / 2.0
+        candidates = []
+        for k, v in positions.items():
+            if not isinstance(v, dict):
+                continue
+            try:
+                idx = int(k)
+                entry = float(v.get("entry", 0.0) or 0.0)
+                qty = float(v.get("qty", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if entry <= 0 or qty <= 0 or not np.isfinite(entry) or not np.isfinite(qty):
+                continue
+            if idx in deferred_idxs:
+                continue
+            gross = (entry - rate) * qty if self._is_short else (rate - entry) * qty
+            est_fee = (entry + rate) * qty * half_fee
+            pnl = gross - est_fee
+            if pnl >= 0 or not np.isfinite(pnl):
+                continue
+            candidates.append((idx, entry, v, pnl))
+        if not candidates:
+            return None
+        if ts_cfg["slot_rule"] == "oldest":
+            candidates.sort(key=lambda x: (x[0], x[3]))
+        else:
+            candidates.sort(key=lambda x: (x[3], x[0]))
+        idx, entry, v, pnl = candidates[0]
+        logger.info(
+            f"{GRID_TAG} 超时释放格位 | Pair={trade.pair} | "
+            f"idx={idx} | entry={entry:.6f} | 浮动盈亏={pnl:.4f} | "
+            f"空闲={elapsed_hours:.1f}h | rule={ts_cfg['slot_rule']}"
+        )
+        return (idx, entry, v)
+
+    def _resolve_reduce_slots(self, trade, positions, executable_price, step,
+                              current_time, lower=None, upper=None):
+        """止盈命中格位优先；无命中时回退到超时释放一格（grid.time_stop）。"""
+        to_close = self._select_eligible_reduce_slots(
+            trade, positions, executable_price, step, lower=lower, upper=upper
+        )
+        if to_close:
+            return to_close
+        ts_slot = self._grid_timeout_release_slot(
+            trade, positions, executable_price, current_time
+        )
+        return [ts_slot] if ts_slot is not None else []
+
+    def _select_eligible_reduce_slots(self, trade, positions, executable_price: float,
+                                      step: float | None = None,
+                                      lower=None, upper=None):
+        """返回所有已到达各自止盈价的格位（LIFO 排序），不再共用一个锚点减仓线。"""
+        if executable_price <= 0 or not np.isfinite(executable_price):
+            return []
+        targets = self._grid_slot_reduce_targets(
+            trade, positions, step, lower=lower, upper=upper
+        )
+        selected = []
+        for k, v in (positions or {}).items():
+            if not isinstance(v, dict):
+                continue
+            try:
+                idx = int(k)
+                entry = float(v.get("entry", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            target = targets.get(idx)
+            if target is None:
+                continue
+            hit = executable_price <= target if self._is_short else executable_price >= target
+            if hit:
+                selected.append((idx, entry, v))
+        selected.sort(key=lambda x: x[0], reverse=True)
+        return selected
+
+    # ★ 兼容旧调用：基于动态开仓价计算止盈价
+    def _grid_tp_price(self, entry_price: float, trade=None) -> float:
+        return self._grid_next_reduce_price(trade, entry_price)
+
+    @property
+    def _is_short(self) -> bool:
+        return bool(self.can_short)
+
+    @property
+    def _entry_order_side(self) -> str:
+        return "sell" if self._is_short else "buy"
+
+    @property
+    def _exit_order_side(self) -> str:
+        return "buy" if self._is_short else "sell"
+
+    # ============================================================
+    # 入场信号
+    # ============================================================
+    def populate_entry_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
+        col_long = "enter_long"
+        col_short = "enter_short"
+        if col_long not in dataframe.columns: dataframe[col_long] = 0
+        if col_short not in dataframe.columns: dataframe[col_short] = 0
+
+        dataframe[col_long] = 0
+        dataframe[col_short] = 0
+
+        pair = metadata.get("pair")
+        if (
+                not self._is_backtesting()
+                and pair
+                and len(dataframe) > 1
+                and not self._data_is_stale(pair, dataframe.iloc[-1]["date"], dataframe)
+        ):
+            self._update_flat_grid_trailing(dataframe, pair)
+
+        if pair and not self._is_backtesting() and self._dynamic_whitelist_enabled():
+            if not self._is_pair_in_whitelist(pair):
+                if pair not in self._whitelist_entry_block_logged:
+                    logger.info(
+                        f"{GRID_TAG} [{pair}] 不在当前有效白名单 "
+                        f"{self._get_effective_whitelist()} 中，暂停生成入场信号"
+                    )
+                    self._whitelist_entry_block_logged.add(pair)
+                return dataframe
+            self._whitelist_entry_block_logged.discard(pair)
+
+        g = self._grid_cfg()
+        lower, upper = self._historical_grid_bounds(dataframe, pair)
+        try:
+            dataframe["grid_lower_bound"] = lower
+            dataframe["grid_upper_bound"] = upper
+        except Exception:
+            pass
+        if (
+                self._is_backtesting()
+                and self._is_adaptive_range_enabled()
+                and pair
+                and "date" in dataframe
+        ):
+            try:
+                vol_series = self._vol_step_factor_series(dataframe, pair, lower, upper)
+                if vol_series is not None:
+                    dataframe["grid_vol_step_factor"] = vol_series
+            except Exception:
+                pass
+        start_mode = str(g.get("start_mode", "grid")).lower()
+        trigger_price = self._cfg_float(g, "trigger_price", 0.0)
+        # 多因子/对冲为多币种场景，单一绝对触发价无法适配各币种价位，
+        # 「触发价启动」仅手动单币模式有意义；兼容旧配置回退为网格触发
+        if start_mode == "trigger" and (
+                g.get("scanner_enabled") or g.get("hedge_mode") or g.get("dynamic_whitelist")
+        ):
+            start_mode = "grid"
+
+        valid_bounds = (
+                lower.notna()
+                & upper.notna()
+                & (lower > 0)
+                & (upper > lower)
+        )
+        if not valid_bounds.any():
+            return dataframe
+
+        if start_mode == "trigger" and trigger_price > 0:
+            prev_close = dataframe['close'].shift(1)
+            if self._is_short:
+                cross_up = (prev_close < trigger_price) & (dataframe['close'] >= trigger_price)
+                dataframe.loc[cross_up, col_short] = 1
+                dataframe.loc[cross_up, "enter_tag"] = "grid_trigger"
+            else:
+                cross_down = (prev_close > trigger_price) & (dataframe['close'] <= trigger_price)
+                dataframe.loc[cross_down, col_long] = 1
+                dataframe.loc[cross_down, "enter_tag"] = "grid_trigger"
+            return dataframe
+
+        if start_mode == "immediate":
+            in_range = (
+                    valid_bounds
+                    & (dataframe['close'] >= lower)
+                    & (dataframe['close'] <= upper)
+            )
+            if self._is_short:
+                dataframe.loc[in_range, col_short] = 1
+                dataframe.loc[in_range, "enter_tag"] = "grid_immediate"
+            else:
+                dataframe.loc[in_range, col_long] = 1
+                dataframe.loc[in_range, "enter_tag"] = "grid_immediate"
+            return dataframe
+
+        count = self._cfg_int(g, "grid_count", 0)
+        if count <= 0:
+            return dataframe
+
+        close = dataframe["close"].astype(float)
+        prev_close = close.shift(1)
+        prev_lower = lower.shift(1)
+        prev_upper = upper.shift(1)
+        algo = str(g.get("spacing_algo", "arithmetic")).lower()
+        if algo == "geometric":
+            denom = np.log(upper / lower)
+            idx_now = np.floor(np.log(close / lower) / denom * count)
+            prev_denom = np.log(prev_upper / prev_lower)
+            idx_prev = np.floor(np.log(prev_close / prev_lower) / prev_denom * count)
+        else:
+            idx_now = np.floor((close - lower) / (upper - lower) * count)
+            idx_prev = np.floor((prev_close - prev_lower) / (prev_upper - prev_lower) * count)
+        idx_now = idx_now.clip(0, count - 1)
+        idx_prev = idx_prev.clip(0, count - 1)
+        valid_previous = (
+                prev_lower.notna()
+                & prev_upper.notna()
+                & (prev_lower > 0)
+                & (prev_upper > prev_lower)
+                & prev_close.notna()
+        )
+
+        if self._is_short:
+            trigger_mask = valid_bounds & valid_previous & (idx_now > idx_prev)
+            dataframe.loc[trigger_mask, col_short] = 1
+            dataframe.loc[trigger_mask, "enter_tag"] = "grid_line"
+        else:
+            trigger_mask = valid_bounds & valid_previous & (idx_now < idx_prev)
+            dataframe.loc[trigger_mask, col_long] = 1
+            dataframe.loc[trigger_mask, "enter_tag"] = "grid_line"
+        return dataframe
+
+    def _update_flat_grid_trailing(self, dataframe: DataFrame, pair: str) -> None:
+        """Continue moving this pair's grid on completed candles while it is flat."""
+        completed_candle = dataframe.iloc[-2]
+        close_price = float(completed_candle["close"])
+        if close_price <= 0 or not np.isfinite(close_price):
+            return
+
+        candle_key = str(completed_candle.get("date", ""))
+        if not candle_key or self._last_flat_trailing_candle.get(pair) == candle_key:
+            return
+
+        try:
+            if list(Trade.get_trades_proxy(pair=pair, is_open=True)):
+                return
+        except Exception:
+            logger.exception(f"{GRID_TAG} [{pair}] 检查空仓状态失败，跳过空仓网格追踪")
+            return
+
+        self._last_flat_trailing_candle[pair] = candle_key
+        self._check_and_apply_trailing(None, close_price, pair=pair)
+
+    def populate_exit_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
+        if self._is_short:
+            dataframe['exit_short'] = 0
+        else:
+            dataframe['exit_long'] = 0
+        return dataframe
+
+    def confirm_trade_entry(self, pair, order_type, amount, rate, time_in_force, current_time, entry_tag, side,
+                            **kwargs):
+        try:
+            g = self._grid_cfg()
+            if self._is_backtesting() and self._historical_scanner_enabled():
+                if not self._historical_pair_allowed(pair, current_time):
+                    return False
+            # ★ 门禁 1：动态白名单扫描/配置生效期间，或对冲联合止盈挂起期间，禁止新开仓
+            if not self._is_backtesting() and self._dynamic_whitelist_enabled() and (
+                    self._is_whitelist_scanning() or self._is_hedge_switch_pending()
+            ):
+                logger.info(f"{GRID_TAG} [{pair}] 动态白名单扫描/生效中或对冲换币挂起，暂缓新开仓")
+                return False
+
+            # ★ 门禁 2：开仓前校验交易对是否在最新白名单内
+            if not self._is_backtesting() and not self._is_pair_in_whitelist(pair):
+                if pair not in self._whitelist_entry_block_logged:
+                    logger.info(
+                        f"{GRID_TAG} [{pair}] 不在当前有效白名单 "
+                        f"{self._get_effective_whitelist()} 中，拒绝开仓"
+                    )
+                    self._whitelist_entry_block_logged.add(pair)
+                return False
+            self._whitelist_entry_block_logged.discard(pair)
+
+            # 杠杆设置：dry_run 尝试设置，实盘以交易所真实限制为准
+            try:
+                if not self._is_backtesting() and hasattr(self, 'dp') and self.dp and hasattr(self.dp,
+                                                                                              'exchange') and self.dp.exchange:
+                    exchange = self.dp.exchange
+                    target_lev = float(self.config.get('leverage', 5.0) or 5.0)
+                    is_dry_run = bool(self.config.get("dry_run", False))
+
+                    if is_dry_run:
+                        # dry_run 下尝试设置杠杆，失败不影响模拟撮合
+                        try:
+                            exchange.set_leverage(target_lev, pair)
+                            logger.info(f"{GRID_TAG} confirm_trade_entry: 干跑设置 {pair} 杠杆 {target_lev}x")
+                        except Exception as e:
+                            logger.warning(f"{GRID_TAG} confirm_trade_entry: 干跑设置杠杆失败: {e}")
+
+                        try:
+                            for markets_attr in ['markets', '_markets']:
+                                markets_dict = getattr(exchange, markets_attr, None)
+                                if markets_dict and isinstance(markets_dict, dict):
+                                    market = markets_dict.get(pair)
+                                    if market and isinstance(market, dict):
+                                        limits = market.setdefault('limits', {})
+                                        lev_limits = limits.setdefault('leverage', {'min': 1, 'max': 75})
+                                        old_max = lev_limits.get('max', 1)
+                                        if old_max < target_lev:
+                                            lev_limits['max'] = max(75.0, target_lev)
+                                            logger.info(
+                                                f"{GRID_TAG} confirm_trade_entry: 干跑修改 {pair} 杠杆上限 "
+                                                f"{old_max}x -> {lev_limits['max']}x"
+                                            )
+                        except Exception as e:
+                            logger.warning(f"{GRID_TAG} confirm_trade_entry: 干跑修改市场数据失败: {e}")
+                    else:
+                        # 实盘：不修改本地市场数据，不强制 set_leverage
+                        # 真实杠杆由交易所决定，策略层通过 leverage() 读取 max_leverage 自适应
+                        try:
+                            market = exchange.market(pair) if hasattr(exchange, "market") else None
+                            real_max = None
+                            if isinstance(market, dict):
+                                real_max = (market.get("limits") or {}).get("leverage", {}).get("max")
+                            if real_max is not None and target_lev > float(real_max):
+                                logger.warning(
+                                    f"{GRID_TAG} confirm_trade_entry: 实盘目标杠杆 {target_lev}x "
+                                    f"超过交易所上限 {real_max}x | Pair={pair} | 将以实际上限开仓"
+                                )
+                        except Exception:
+                            pass
+            except Exception as e:
+                logger.warning(f"{GRID_TAG} confirm_trade_entry: 杠杆检查失败: {e}")
+
+            candle_str = self._get_candle_str(current_time)
+            if self._last_candle_str.get(pair) == candle_str:
+                return False
+            if self._data_is_stale(pair, current_time):
+                return False
+
+            historical_bounds = self._historical_bounds_at(pair, current_time)
+            lower, upper = historical_bounds or self._runtime_grid_bounds(pair)
+            if upper <= 0 or lower <= 0:
+                return False
+
+            try:
+                open_trades = list(Trade.get_trades_proxy(pair=pair, is_open=True))
+            except Exception:
+                open_trades = []
+            same_side_open = any(
+                bool(getattr(t, "is_short", False)) == bool(self._is_short)
+                for t in open_trades
+            )
+            if same_side_open:
+                return False
+
+            if rate < lower or rate > upper:
+                return False
+
+            # ★★★ 新增：最小名义价值预校验
+            try:
+                market = self.dp.market(pair) if hasattr(self, 'dp') else None
+
+                # 1. 获取交易所对该交易对的真实杠杆上限（和 Freqtrade 内部调用 leverage() 时传的值一致）
+                real_max_leverage = 100.0  # 默认兜底
+                min_notional = 5.0
+                if market:
+                    lev_limits = (market.get("limits") or {}).get("leverage") or {}
+                    if lev_limits.get("max") is not None:
+                        real_max_leverage = float(lev_limits["max"])
+                    cost_limits = (market.get("limits") or {}).get("cost") or {}
+                    if cost_limits.get("min") is not None:
+                        min_notional = float(cost_limits["min"])
+
+                # 2. 用真实上限调用 leverage()，拿到真正会应用的杠杆（降级后的值）
+                lev = float(self.leverage(
+                    pair=pair,
+                    current_time=current_time,
+                    current_rate=rate,
+                    proposed_leverage=1.0,
+                    max_leverage=real_max_leverage,  # ★ 关键：传真实上限，而不是 100.0
+                    entry_tag=entry_tag,
+                    side=side,
+                ) or 1.0)
+
+                # 3. 计算单格保证金 × 真实杠杆 = 名义价值
+                planned_stake = self._calc_grid_amount(trade=None, price=rate)
+                planned_notional = planned_stake * lev
+
+                # 4. 名义价值不足 → 直接拒绝开仓，避免污染全局 Wallets
+                if planned_notional < min_notional:
+                    logger.warning(
+                        f"{GRID_TAG} [安全拦截] {pair} 计划保证金 {planned_stake:.2f} USDT "
+                        f"× 真实杠杆 {lev:.2f}x（交易所上限 {real_max_leverage:.0f}x）"
+                        f"= {planned_notional:.2f} 名义价值，低于交易所最低要求 {min_notional:.2f} USDT。"
+                        f"已阻止该交易对开仓，避免污染全局资金账本。"
+                    )
+                    return False
+
+                # 5. 杠杆被降级时，额外打一条 info，方便用户看到"为什么这个币的止盈/仓位跟预期不一样"
+                target_lev = float(self.config.get("leverage", 1.0) or 1.0)
+                if lev < target_lev - 0.01:
+                    logger.warning(
+                        f"{GRID_TAG} [杠杆降级提示] {pair} 配置杠杆 {target_lev}x，"
+                        f"但交易所实际最大 {real_max_leverage:.0f}x，将使用 {lev:.2f}x 开仓。"
+                        f"该交易对的保证金、止盈价、强平价都会按 {lev:.2f}x 重新计算。"
+                    )
+
+            except Exception as e:
+                logger.exception(f"{GRID_TAG} [安全拦截] 名义价值校验异常: {e}，强制拒绝开仓以防崩坏")
+                return False
+
+            # ★ 保证金占用风控：全部持仓占用超限时禁止新开仓
+            planned_stake = self._calc_grid_amount(trade=None, price=rate)
+            if self._grid_margin_limit_block(pair, None, rate, planned_stake):
+                return False
+
+            # ★ 趋势过滤（入场侧）：与加仓暂停共用同一 4h 动量判定与动态阈值，
+            #   做空遇暴涨/做多遇暴跌时拒绝开新仓；限频日志防刷屏。
+            #   回测中 _get_4h_frame 按 current_time 截断，实盘取最新已收盘 4h，口径一致。
+            entry_paused, entry_reason = self._check_trend_pause(pair, current_time)
+            if entry_paused:
+                log_key = f"trend_entry_{pair}"
+                if log_key not in self._trend_entry_block_logged:
+                    logger.warning(f"{GRID_TAG} [{pair}] {entry_reason}，拒绝开仓")
+                    self._trend_entry_block_logged.add(log_key)
+                return False
+            self._trend_entry_block_logged.discard(f"trend_entry_{pair}")
+
+            # ★ EMA 结构过滤（入场侧）：与加仓共用同一 4h 排列判定，
+            #   最近 enter_bars 根已收盘 4h 连续逆向排列时拒绝开新仓。
+            if self._ema_filter_enabled():
+                ema_sig = self._ema_stack_signal(pair, current_time)
+                if ema_sig and ema_sig.get("adverse_enter"):
+                    ema_log_key = f"ema_entry_{pair}"
+                    if ema_log_key not in self._trend_entry_block_logged:
+                        stack_cn = "多头" if self._is_short else "空头"
+                        logger.warning(
+                            f"{GRID_TAG} [{pair}] 4h EMA小中大周期呈{stack_cn}排列，拒绝开仓"
+                        )
+                        self._trend_entry_block_logged.add(ema_log_key)
+                    return False
+                self._trend_entry_block_logged.discard(f"ema_entry_{pair}")
+
+            # ★ 日线趋势过滤（入场侧）：与加仓共用同一 1d 排列判定，
+            #   最近 enter_bars 根已收盘日 K 连续逆向排列时拒绝开新仓。
+            if self._daily_filter_enabled():
+                daily_sig = self._daily_stack_signal(pair, current_time)
+                if daily_sig and daily_sig.get("adverse_enter"):
+                    daily_log_key = f"daily_entry_{pair}"
+                    if daily_log_key not in self._trend_entry_block_logged:
+                        stack_cn = "多头" if self._is_short else "空头"
+                        logger.warning(
+                            f"{GRID_TAG} [{pair}] 日线EMA快中周期呈{stack_cn}排列，拒绝开仓"
+                        )
+                        self._trend_entry_block_logged.add(daily_log_key)
+                    return False
+                self._trend_entry_block_logged.discard(f"daily_entry_{pair}")
+
+            # ★ 弹性槽位闸门（僵尸仓位派生扩张）：已占满基础上限时，
+            #   仅当扩张条件满足（扫描分数 ≥ 阈值）才允许新开仓；
+            #   全部持仓占用率由上方 _grid_margin_limit_block 前置拦截。
+            elastic_state = self._elastic_slot_state(pair, current_time)
+            if elastic_state == "blocked":
+                elastic_log_key = f"elastic_block_{pair}"
+                if elastic_log_key not in self._trend_entry_block_logged:
+                    logger.warning(
+                        f"{GRID_TAG} [{pair}] 弹性槽位未放行（基础上限占满且扩张条件未满足），拒绝开仓"
+                    )
+                    self._trend_entry_block_logged.add(elastic_log_key)
+                return False
+            self._trend_entry_block_logged.discard(f"elastic_block_{pair}")
+
+            self._last_candle_str[pair] = candle_str
+            return True
+        except Exception:
+            return False
+
+    # ============================================================
+    # 核心：加仓 / 减仓（基于动态锚点）
+    # ============================================================
+    def adjust_trade_position(self, trade, current_time, current_rate, current_profit, **kwargs):
+        try:
+            g = self._grid_cfg()
+            if not self._get_bool(trade, "grid_n_initialized", False): return None
+
+            if getattr(trade, "has_open_orders", False): return None
+
+            candle_str = self._get_candle_str(current_time)
+            if self._last_candle_str.get(trade.pair) == candle_str: return None
+
+            # A full fragment close can be rejected before an order exists
+            # when the exchange rounds the exit quantity to zero. Back off
+            # before trying again instead of requesting the same exit every
+            # position-adjustment cycle.
+            retry_until = self._full_reduce_retry_after.get(trade.id)
+            if retry_until is None:
+                retry_until = self._get_float(trade, "grid_full_reduce_retry_until", 0.0)
+            try:
+                if retry_until > 0 and float(getattr(trade, "amount", 0) or 0) <= 0:
+                    logger.info(f"{GRID_TAG} 仓位已 flat，清理遗留碎片重试锁 | trade_id={trade.id}")
+                    self._clear_full_reduce_retry(trade)
+                    retry_until = 0.0
+            except (TypeError, ValueError):
+                pass
+            if retry_until > current_time.timestamp():
+                return None
+            if retry_until > 0:
+                self._clear_full_reduce_retry(trade)
+
+            # 已切换 custom_exit 整笔清理时，adjust 不再重复发起请求
+            if self._get(trade, "grid_full_exit_reason", None):
+                try:
+                    if float(getattr(trade, "amount", 0) or 0) <= 0:
+                        self._clear_full_exit_fallback(trade)
+                    else:
+                        return None
+                except (TypeError, ValueError):
+                    self._clear_full_exit_fallback(trade)
+
+            df, _ = self.dp.get_analyzed_dataframe(trade.pair, self.timeframe)
+            if df is None or df.empty: return None
+            # The last dataframe row is the still-forming candle in live mode.
+            # Tracking must react to the latest completed candle only.
+            close_price = float(df.iloc[-2]['close'] if len(df) > 1 else df.iloc[-1]['close'])
+            if close_price <= 0 or pd.isna(close_price) or np.isinf(close_price): return None
+            try:
+                executable_price = float(current_rate)
+            except (TypeError, ValueError):
+                executable_price = close_price
+            if executable_price <= 0 or not np.isfinite(executable_price):
+                executable_price = close_price
+            action_price = max(close_price, executable_price) if not self._is_short else min(
+                close_price, executable_price
+            )
+            if self._data_is_stale(trade.pair, current_time, df):
+                return None
+
+            entry_candle = self._get(trade, "grid_entry_candle", None)
+            if entry_candle == candle_str:
+                return None
+            guard_until = self._get_int(trade, "grid_entry_guard_until", 0)
+            if guard_until > 0 and current_time.timestamp() < guard_until:
+                return None
+
+            positions = self._get_grid_positions(trade)
+            self._refresh_vol_step_factor(trade, current_time)
+            self._check_and_apply_trailing(trade, close_price)
+
+            # ★ 趋势过滤：暂停/恢复均为持久化状态机（trend_paused 存于 trade）
+            #   - 暂停：当前 4h 动量越过暂停阈值 → 置位（跨 K 线/重启保留）
+            #   - 恢复：仅当指标回落到复位阈值以下（滞回带真正生效）；
+            #     减仓成交只打 reduced_since_pause 标记，不再无条件复位
+            #   - 加仓/重启闸门只看 trend_paused 标志，不看瞬时阈值
+            trend_blocked = False
+            if self._is_trend_filter_enabled(trade):
+                if self._get_bool(trade, "trend_paused", False):
+                    should_resume, reason = self._check_trend_resume(trade, action_price, current_time)
+                    if should_resume:
+                        logger.info(f"{GRID_TAG} 趋势过滤已恢复 | {reason} | Pair={trade.pair}")
+
+                paused_now, reason = self._check_trend_pause(trade.pair, current_time)
+                if paused_now:
+                    if not self._get_bool(trade, "trend_paused", False):
+                        self._set(trade, "trend_paused", True)
+                        self._set(trade, "trend_paused_since", time.time())
+                        self._set(trade, "reduced_since_pause", False)
+                    logger.warning(f"{GRID_TAG} {reason} | Pair={trade.pair}")
+                # 暂停只限制加仓/重启，不能 return，否则止盈减仓也会被一起冻结。
+                trend_blocked = self._get_bool(trade, "trend_paused", False)
+
+            # ★ EMA 多周期排列结构过滤：独立于动量暂停的持久化闸门，
+            #   做空遇 4h 多头排列 / 做多遇空头排列时阻断加仓与重启；
+            #   减仓分支不受影响（本标志只在下方加仓/重启处生效）。
+            if self._ema_filter_enabled() and self._update_ema_block(trade, current_time, action_price):
+                trend_blocked = True
+
+            # ★ 日线级趋势过滤：独立于 4h 动量/EMA 排列的持久化闸门，
+            #   做空遇日线多头排列 / 做多遇日线空头排列时阻断加仓与重启；
+            #   捕捉数周级慢趋势，减仓分支不受影响。
+            if self._daily_filter_enabled() and self._update_daily_block(trade, current_time, action_price):
+                trend_blocked = True
+
+            g = self._grid_cfg()
+
+            # The live boundaries are the source of truth after the first fill.
+            dyn_lower = self._get_float(trade, "grid_dyn_lower", self._cfg_float(g, "lower_price", 0.0))
+            dyn_upper = self._get_float(trade, "grid_dyn_upper", self._cfg_float(g, "upper_price", 0.0))
+            step = self._get_grid_step_for_bounds(dyn_lower, dyn_upper)
+            self._sync_grid_mode_anchor(
+                trade, positions, executable_price,
+                dyn_lower, dyn_upper, step,
+            )
+
+            try:
+                actual_amount = float(getattr(trade, "amount", 0) or 0)
+                if actual_amount <= 0:
+                    self._set_grid_positions(trade, {})
+                    self._pending_reduce.pop(trade.id, None)
+            except (TypeError, ValueError):
+                return None
+
+            try:
+                lev = float(getattr(trade, "leverage", 1.0) or 1.0)
+            except (TypeError, ValueError):
+                lev = 1.0
+            if lev <= 0 or not np.isfinite(lev):
+                try:
+                    market = self.dp.market(trade.pair)
+                    real_max = 100.0
+                    if market:
+                        real_max = float((market.get("limits") or {}).get("leverage", {}).get("max") or 100.0)
+                    lev = float(self.leverage(
+                        pair=trade.pair, current_time=current_time, current_rate=current_rate,
+                        proposed_leverage=1.0, max_leverage=real_max,
+                        entry_tag=None, side=self._side_str
+                    ) or 1.0)
+                except Exception:
+                    lev = 1.0
+
+            # ★ 自愈兜底：账本中低于可成交下限的"尘埃格"会让 deferred 批次合并
+            #   覆盖全部持仓，触发"最近格覆盖全部实际持仓"护栏造成死锁。
+            #   这里主动把尘埃格并入相邻格（仅改账本，不提前卖出），
+            #   保证后续每次减仓批次数量都小于实际持仓。
+            if len(positions) > 1:
+                try:
+                    heal_min_qty, _, _ = self._get_amount_limits(trade)
+                    heal_min_qty = float(heal_min_qty or 0.0)
+                except Exception:
+                    heal_min_qty = 0.0
+                heal_total = 0.0
+                for _v in positions.values():
+                    try:
+                        heal_total += float((_v or {}).get("qty", 0.0) or 0.0)
+                    except (TypeError, ValueError):
+                        pass
+                heal_guard = 0
+                while len(positions) > 1 and heal_guard < 16:
+                    heal_guard += 1
+                    dust_key = None
+                    dust_qty = 0.0
+                    dust_entry = 0.0
+                    for k, v in positions.items():
+                        if not isinstance(v, dict):
+                            continue
+                        try:
+                            q = float(v.get("qty", 0.0) or 0.0)
+                            e = float(v.get("entry", 0.0) or 0.0)
+                        except (TypeError, ValueError):
+                            continue
+                        if q <= 0 or not np.isfinite(q):
+                            continue
+                        slot_margin = (q * e) / lev if lev > 0 and e > 0 else q * e
+                        is_dust = (
+                                (heal_min_qty > 0 and q < heal_min_qty)
+                                or (heal_total > 0 and q <= heal_total * 0.002)
+                                or (0 < slot_margin < 0.5)
+                        )
+                        if is_dust and (dust_key is None or q < dust_qty):
+                            dust_key, dust_qty, dust_entry = k, q, e
+                    if dust_key is None:
+                        break
+                    try:
+                        didx = int(dust_key)
+                    except (TypeError, ValueError):
+                        break
+                    slot = positions.get(dust_key)
+                    merged_idx = self._merge_smallest_reduce_slot(
+                        trade, positions, [(didx, dust_entry, slot or {})]
+                    )
+                    if merged_idx is None:
+                        break
+                    positions = self._get_grid_positions(trade)
+                    heal_total = 0.0
+                    for _v in positions.values():
+                        try:
+                            heal_total += float((_v or {}).get("qty", 0.0) or 0.0)
+                        except (TypeError, ValueError):
+                            pass
+                    logger.info(
+                        f"{GRID_TAG} 自愈合并尘埃格 | {trade.pair} | "
+                        f"格位={dust_key} 建仓={dust_entry:.4f} 数量={dust_qty:.6f} | "
+                        f"剩余格位={len(positions)}"
+                    )
+
+            if not positions:
+                trade_stake = float(getattr(trade, "stake_amount", 0) or 0)
+                if actual_amount > 0 and trade_stake > 0 and np.isfinite(trade_stake):
+                    self._last_candle_str[trade.pair] = candle_str
+                    self._set(trade, "grid_pending_reduce", [])
+                    self._set(trade, "grid_cleanup_pending", True)
+                    return self._request_full_exit(
+                        trade, "grid_reduce_cleanup", current_time,
+                        executable_price, trade_stake, kwargs,
+                    )
+
+                restart = bool(g.get("restart_after_all_tp", False)) and not trend_blocked
+                if restart:
+                    if self._get_bool(trade, "grid_stopped", False):
+                        return None
+
+                    # ★ 回测：历史白名单门禁（对齐实盘 _is_pair_in_whitelist 校验）。
+                    #   _historical_pair_allowed 对已开仓 pair 恒真（开仓豁免），
+                    #   重启决策需直接查历史白名单集合。
+                    if self._is_backtesting() and self._historical_scanner_enabled():
+                        try:
+                            self._update_historical_universe(current_time)
+                            _allowed_pairs = self._historical_universe_whitelist or set()
+                            _hedge_active = getattr(self, "_historical_active_pair", None)
+                            _is_hedge = bool((self._grid_cfg() or {}).get("hedge_mode"))
+                            if trade.pair not in _allowed_pairs and not (
+                                _is_hedge and _hedge_active and trade.pair == _hedge_active
+                            ):
+                                logger.info(
+                                    f"{GRID_TAG} [{trade.pair}] 已不在历史白名单中，跳过重启"
+                                )
+                                return None
+                        except Exception:
+                            pass
+
+                    # ★ 修复：动态白名单扫描/生效期间禁止同 pair 重启，
+                    # 否则会绕过 _trigger_dynamic_whitelist_scan 的门禁锁，
+                    # 导致"平了又开"永远不换币。
+                    if self._dynamic_whitelist_enabled() and (
+                            self._is_whitelist_scanning() or self._is_hedge_switch_pending()
+                    ):
+                        logger.info(
+                            f"{GRID_TAG} [{trade.pair}] 动态白名单扫描/生效中或对冲换币挂起，暂缓网格重启"
+                        )
+                        return None
+
+                    if actual_amount <= 0:
+                        self._set(trade, "grid_allow_restart", True)
+
+                    if not self._get_bool(trade, "grid_allow_restart", False):
+                        return None
+
+                    # ★ 修复：即使扫描锁已释放，也要校验当前 pair 是否仍在有效白名单内
+                    if self._dynamic_whitelist_enabled() and not self._is_pair_in_whitelist(trade.pair):
+                        logger.info(
+                            f"{GRID_TAG} [{trade.pair}] 已不在有效白名单 "
+                            f"{self._get_effective_whitelist()} 中，跳过重启"
+                        )
+                        return None
+
+                    if self._last_candle_str.get(trade.pair) == candle_str:
+                        return None
+                    if getattr(trade, "has_open_orders", False):
+                        return None
+
+                    restart_price = action_price
+                    buy_usdt = self._calc_grid_add_amount(trade, restart_price)
+                    if buy_usdt <= 0 or pd.isna(buy_usdt) or np.isinf(buy_usdt):
+                        return None
+
+                    # ★ 保证金占用风控：超限时禁止重启首仓
+                    if self._grid_margin_limit_block(
+                            trade.pair, trade, restart_price, buy_usdt
+                    ):
+                        return None
+
+                    logger.info(
+                        f"{GRID_TAG} {RED}▲ 触发全部平仓后重启(立即开首仓){RESET} | "
+                        f"{trade.pair} | 价格={close_price:.4f} | 保证金={buy_usdt:.2f}"
+                    )
+
+                    self._last_candle_str[trade.pair] = candle_str
+                    self._pending_add = getattr(self, "_pending_add", {})
+
+                    # 用时间戳作为新首仓的唯一 ID
+                    new_idx = int(current_time.timestamp())
+                    self._pending_add[trade.id] = {
+                        "idx": [new_idx],
+                        "timestamp": current_time.timestamp(),
+                    }
+                    self._set(
+                        trade,
+                        "grid_pending_add",
+                        json.dumps(self._pending_add[trade.id], allow_nan=False),
+                    )
+                    self._set(trade, "grid_allow_restart", False)
+
+                    return float(buy_usdt), f"grid_add_multi_{new_idx}"
+
+                return None
+
+            # ---- 1) 检查止盈（动态计算）----
+            to_close = []
+            pending_reduce_set = self._pending_reduce.get(trade.id)
+            if pending_reduce_set is None:
+                raw_pending = self._get(trade, "grid_pending_reduce", [])
+                if isinstance(raw_pending, str):
+                    try:
+                        raw_pending = json.loads(raw_pending)
+                    except (TypeError, ValueError):
+                        raw_pending = []
+                try:
+                    pending_reduce_set = {int(x) for x in (raw_pending or [])}
+                except (TypeError, ValueError):
+                    pending_reduce_set = set()
+
+            # Freqtrade can reject a partial exit before creating an order when
+            # exchange precision leaves a remainder below the minimum stake.
+            # There is then no cancellation callback to clear this in-memory/
+            # persisted marker, so recover it on the next adjustment cycle.
+            if pending_reduce_set:
+                logger.warning(
+                    f"{GRID_TAG} 清理无订单的遗留减仓状态 | pending={sorted(pending_reduce_set)}"
+                )
+                deferred_reduce = self._get(trade, "grid_deferred_reduce", [])
+                if isinstance(deferred_reduce, str):
+                    try:
+                        deferred_reduce = json.loads(deferred_reduce)
+                    except (TypeError, ValueError):
+                        deferred_reduce = []
+                try:
+                    deferred_reduce_set = {
+                        int(idx) for idx in (deferred_reduce or [])
+                        if str(int(idx)) in positions
+                    }
+                except (TypeError, ValueError):
+                    deferred_reduce_set = set()
+                deferred_reduce_set.update(
+                    idx for idx in pending_reduce_set if str(idx) in positions
+                )
+                self._set(
+                    trade,
+                    "grid_deferred_reduce",
+                    sorted(deferred_reduce_set),
+                )
+                pending_reduce_set.clear()
+                self._pending_reduce.pop(trade.id, None)
+                self._set(trade, "grid_pending_reduce", [])
+
+            # 每格独立止盈：用可执行价（current_rate）复核，只有该格自己的
+            # entry±tp 目标被当前价触及时才减仓；信号收盘价仅用于趋势判断。
+            # 多空两腿看到同一个 current_rate，对冲两侧天然对称。
+            anchor_levels = self._grid_anchor_levels(trade, dyn_lower, dyn_upper)
+            if anchor_levels:
+                _, _, next_add_p, _ = anchor_levels
+                self._set(trade, "grid_next_add_price", next_add_p)
+            next_reduce_p = self._next_slot_reduce_price(
+                trade, positions, step, lower=dyn_lower, upper=dyn_upper
+            )
+            if next_reduce_p > 0:
+                self._set(trade, "grid_next_reduce_price", next_reduce_p)
+            to_close = self._resolve_reduce_slots(
+                trade, positions, executable_price, step, current_time,
+                lower=dyn_lower, upper=dyn_upper,
+            )
+
+            if to_close:
+                # 减仓分支同样按 K 线节流：一根 K 线最多触发一批减仓，
+                # 防止触发条件在整根 K 线内持续成立时每次迭代都砍一格。
+                self._last_candle_str[trade.pair] = candle_str
+                deferred_reduce = self._get(trade, "grid_deferred_reduce", [])
+                if isinstance(deferred_reduce, str):
+                    try:
+                        deferred_reduce = json.loads(deferred_reduce)
+                    except (TypeError, ValueError):
+                        deferred_reduce = []
+                try:
+                    deferred_reduce_set = {
+                        int(idx) for idx in (deferred_reduce or [])
+                        if str(int(idx)) in positions
+                    }
+                except (TypeError, ValueError):
+                    deferred_reduce_set = set()
+
+                current_reduce_set = {int(item[0]) for item in to_close}
+                eligible_now = {
+                    int(item[0]) for item in self._select_eligible_reduce_slots(
+                        trade, positions, executable_price, step,
+                        lower=dyn_lower, upper=dyn_upper,
+                    )
+                }
+                # 只有当前仍满足各自止盈价的 deferred 格位才允许继续合并，
+                # 价格回撤后不再把旧格位当作止盈单提交。
+                deferred_reduce_set &= eligible_now
+                if deferred_reduce_set and current_reduce_set.issubset(deferred_reduce_set):
+                    # Advance to the next eligible, un-deferred slot so small
+                    # fragments can accumulate into an executable batch.
+                    available_positions = {
+                        key: value for key, value in positions.items()
+                        if int(key) not in deferred_reduce_set
+                    }
+                    next_to_close = self._select_eligible_reduce_slots(
+                        trade, available_positions, executable_price, step,
+                        lower=dyn_lower, upper=dyn_upper,
+                    )
+                    if next_to_close:
+                        to_close = next_to_close
+                        current_reduce_set = {int(item[0]) for item in to_close}
+                    elif deferred_reduce_set:
+                        to_close = [
+                            (idx, float(positions[str(idx)]["entry"]), positions[str(idx)])
+                            for idx in sorted(deferred_reduce_set, reverse=True)
+                            if str(idx) in positions
+                        ]
+                        current_reduce_set = {int(item[0]) for item in to_close}
+                    else:
+                        to_close = []
+                        current_reduce_set = set()
+                reduce_batch_set = deferred_reduce_set | current_reduce_set
+                if reduce_batch_set != current_reduce_set and reduce_batch_set:
+                    to_close = [
+                        (int(idx), float(positions[str(idx)]["entry"]), positions[str(idx)])
+                        for idx in sorted(reduce_batch_set, reverse=True)
+                        if str(idx) in positions
+                    ]
+                if not to_close:
+                    # 已无可减仓格位（价格已回撤到各自止盈线之外），清空旧批次。
+                    self._set(trade, "grid_deferred_reduce", [])
+                    return None
+
+                try:
+                    actual_amount_chk = float(getattr(trade, "amount", 0) or 0)
+                except (TypeError, ValueError):
+                    actual_amount_chk = 0.0
+
+                total_pos_qty = 0.0
+                for _, v_all in positions.items():
+                    try:
+                        q_all = float(v_all.get("qty", 0.0) or 0.0)
+                        if q_all > 0 and np.isfinite(q_all):
+                            total_pos_qty += q_all
+                    except (TypeError, ValueError):
+                        pass
+
+                if actual_amount_chk > 0 and total_pos_qty > actual_amount_chk * 1.015:
+                    scale = actual_amount_chk / total_pos_qty
+                    logger.warning(
+                        f"{GRID_TAG} 检测到网格账本数量({total_pos_qty:.6f})大于实际持仓({actual_amount_chk:.6f})，"
+                        f"按比例 {scale:.4f} 对齐各格数量（保留原建仓价与止盈价）"
+                    )
+                    scaled_positions = {}
+                    for k_all, v_all in positions.items():
+                        try:
+                            e_all = float(v_all.get("entry", 0.0) or 0.0)
+                            q_all = float(v_all.get("qty", 0.0) or 0.0)
+                            if e_all > 0 and q_all > 0 and np.isfinite(e_all) and np.isfinite(q_all):
+                                nv = dict(v_all)
+                                nv["qty"] = q_all * scale
+                                scaled_positions[k_all] = nv
+                        except (TypeError, ValueError):
+                            continue
+
+                    if scaled_positions:
+                        positions = scaled_positions
+                        self._set_grid_positions(trade, positions)
+                        to_close = self._resolve_reduce_slots(
+                            trade, positions, executable_price, step, current_time,
+                            lower=dyn_lower, upper=dyn_upper,
+                        )
+                        if not to_close:
+                            return None
+
+                try:
+                    actual_amount = float(getattr(trade, "amount", 0) or 0)
+                    trade_stake = float(getattr(trade, "stake_amount", 0) or 0)
+                except (TypeError, ValueError):
+                    actual_amount = 0.0
+                    trade_stake = 0.0
+
+                # 减仓批次只包含各自止盈价已触发的格位；不可成交时保留持仓，避免兜底整仓平仓。
+                total_margin = 0.0
+                total_pnl = 0.0
+                closed = []
+                exec_info = None
+                return_stake = 0.0
+                total_margin, total_pnl, closed = self._build_grid_reduce_closed(
+                    to_close, lev, executable_price
+                )
+                if total_margin <= 0 or not np.isfinite(total_margin):
+                    return None
+
+                requested_qty = sum(item[2] for item in closed)
+                batch_idxs = {int(item[0]) for item in to_close}
+                position_idxs = {int(k) for k in positions.keys()}
+                covers_all_slots = bool(position_idxs) and batch_idxs == position_idxs
+
+                # 真·账本虚增护栏：仅当"单个格位"的账本数量就覆盖全部实际持仓、
+                # 且账本里还残留其它格位时才跳过（说明账本数量不可信）。
+                # 不能用批次总量判断——deferred 合并后批次=全部格位是正常情形，
+                # 用批次总量判断会把正常全平误判成账本错乱，造成永久死锁。
+                if (
+                        len(to_close) == 1
+                        and actual_amount > 0
+                        and requested_qty >= actual_amount - 1e-9
+                        and len(positions) > 1
+                ):
+                    logger.error(
+                        f"{GRID_TAG} 最近格账本数量覆盖了全部实际持仓，但仍有多个格位，"
+                        f"为防止误平整笔仓位而跳过 | Pair={trade.pair} | "
+                        f"最近格数量={requested_qty:.6f} | 实际持仓={actual_amount:.6f} | "
+                        f"格位数={len(positions)}"
+                    )
+                    return None
+
+                # 减仓批次覆盖全部网格格位且数量≈实际持仓：经济上等价于整笔平仓，
+                # 走 grid_reduce_full 而不是死锁跳过（同时清理 deferred，防止死循环）。
+                if (
+                        covers_all_slots
+                        and actual_amount > 0
+                        and trade_stake > 0
+                        and requested_qty >= actual_amount - 1e-9
+                ):
+                    self._pending_reduce.pop(trade.id, None)
+                    self._set(trade, "grid_pending_reduce", [])
+                    self._set(trade, "grid_deferred_reduce", [])
+                    self._set(trade, "grid_cleanup_pending", True)
+                    logger.warning(
+                        f"{GRID_TAG} 减仓批次覆盖全部网格格位且数量≈实际持仓，"
+                        f"按整笔平仓处理 | Pair={trade.pair} | "
+                        f"批次数量={requested_qty:.6f} | 实际持仓={actual_amount:.6f} | "
+                        f"格位数={len(positions)}"
+                    )
+                    return self._request_full_exit(
+                        trade, "grid_reduce_full", current_time,
+                        executable_price, trade_stake, kwargs,
+                    )
+
+                # Only a final grid whose quantity covers the whole position may close the trade.
+                if (
+                        actual_amount > 0
+                        and trade_stake > 0
+                        and len(positions) == 1
+                        and requested_qty >= actual_amount - 1e-9
+                ):
+                    self._pending_reduce.pop(trade.id, None)
+                    self._set(trade, "grid_pending_reduce", [])
+                    self._set(trade, "grid_deferred_reduce", [])
+                    self._set(trade, "grid_cleanup_pending", True)
+                    return self._request_full_exit(
+                        trade, "grid_reduce_full", current_time,
+                        executable_price, trade_stake, kwargs,
+                    )
+
+                # Freqtrade converts a negative adjustment stake back into quantity.
+                # Reverse that conversion so the order matches the selected grid quantity.
+                if actual_amount > 0:
+                    target_qty = min(requested_qty, actual_amount)
+                else:
+                    target_qty = requested_qty
+                if trade_stake > 0 and actual_amount > 0:
+                    return_stake = target_qty * trade_stake / actual_amount
+                else:
+                    return_stake = total_margin
+                exec_info = self._eval_grid_reduce_executability(
+                    trade,
+                    return_stake,
+                    closed,
+                    lev,
+                    executable_price,
+                    kwargs.get("min_exit_stake", 0.0),
+                )
+
+                if not exec_info["ok"]:
+                    leaves_untradeable_tail = (
+                            exec_info["remaining_qty"] > 0
+                            and (
+                                    exec_info["would_leave_unexitable_remainder"]
+                                    or exec_info["would_leave_precision_remainder"]
+                            )
+                    )
+                    if len(positions) == 1 and leaves_untradeable_tail and trade_stake > 0:
+                        self._pending_reduce.pop(trade.id, None)
+                        self._set(trade, "grid_pending_reduce", [])
+                        self._set(trade, "grid_deferred_reduce", [])
+                        self._set(trade, "grid_cleanup_pending", True)
+                        logger.warning(
+                            f"{GRID_TAG} 仅剩最后一格，单格减仓会留下低于交易所下限的尾仓，"
+                            f"改为整笔尾仓清理 | Pair={trade.pair} | "
+                            f"剩余数量={exec_info['remaining_qty']:.6f} | "
+                            f"剩余保证金={exec_info['remaining_stake_after_precision']:.6f}"
+                        )
+                        return self._request_full_exit(
+                            trade, "grid_reduce_tail_cleanup", current_time,
+                            executable_price, trade_stake, kwargs,
+                        )
+
+                    deferred_reduce_set.update(
+                        int(item[0]) for item in to_close
+                    )
+                    self._set(
+                        trade,
+                        "grid_deferred_reduce",
+                        sorted(deferred_reduce_set),
+                    )
+                    logger.warning(
+                        f"{GRID_TAG} 减仓无法形成可成交数量 | "
+                        f"网格数量={exec_info['requested_qty']:.6f} | 换算数量={exec_info['converted_qty']:.6f} | "
+                        f"可成交数量={exec_info['executable_qty']:.6f} | 最小数量={exec_info['min_qty']:.6f} | "
+                        f"订单名义价值={exec_info['order_cost']:.6f} | 最小名义价值={exec_info['min_cost']:.6f} | "
+                        f"精度后剩余数量={exec_info['remaining_qty']:.6f} | "
+                        f"精度后剩余保证金={exec_info['remaining_stake_after_precision']:.6f} | "
+                        f"剩余保证金={exec_info['remaining_stake']:.6f}，"
+                        f"本轮不下单，待后续减仓格位合并后重新校验。"
+                    )
+                    return None
+
+                # 正常流程
+                pending_reduce_set.update([idx for idx, _, _, _, _ in closed])
+                self._pending_reduce[trade.id] = pending_reduce_set
+                self._set(trade, "grid_pending_reduce", sorted(pending_reduce_set))
+                self._set(trade, "grid_deferred_reduce", [])
+                self._log_reduce(trade, executable_price, closed, total_margin, total_pnl)
+                self._log_state_detail(trade, executable_price)
+
+                return -float(return_stake), f"grid_reduce_multi_{len(closed)}"
+
+            # ---- 2) 检查加仓（动态运行网格）----
+            pending_add = getattr(self, "_pending_add", {}).get(trade.id)
+            if pending_add is None:
+                raw_pending_add = self._get(trade, "grid_pending_add", None)
+                if isinstance(raw_pending_add, str):
+                    try:
+                        raw_pending_add = json.loads(raw_pending_add)
+                    except (TypeError, ValueError):
+                        raw_pending_add = None
+                pending_add = raw_pending_add
+
+            if pending_add:
+                # 提取时间戳（兼容字典和直接传递时间戳的情况）
+                try:
+                    if isinstance(pending_add, dict):
+                        pending_ts = float(pending_add.get("timestamp", 0))
+                    else:
+                        pending_ts = float(pending_add)
+                except (TypeError, ValueError):
+                    pending_ts = 0.0
+
+                elapsed = current_time.timestamp() - pending_ts if pending_ts > 0 else float("inf")
+
+                # ★ 修复：不能仅凭时间超时释放 pending_add，否则在途订单成交后
+                # 会与新一轮加仓叠加，导致同根 K 线双倍下单。
+                # 释放条件收紧为：
+                #   1) 时间戳无效（数据损坏）→ 直接释放，但记 error
+                #   2) 超过硬上限（默认 300s）且交易所确认无在途订单 / 无持仓增量
+                # 其余情况一律 return None 跳过本轮，继续等待。
+                hard_timeout = max(120, self._cfg_int(g, "pending_add_hard_timeout_seconds", 300))
+
+                if pending_ts <= 0:
+                    # 时间戳损坏，无法判断，保守释放并打 error 便于排查
+                    logger.error(
+                        f"{GRID_TAG} pending_add 时间戳无效，强制释放 | trade_id={trade.id}"
+                    )
+                    self._pending_add.pop(trade.id, None)
+                    self._set(trade, "grid_pending_add", None)
+                    # 不 return，允许本轮继续走后续逻辑（但下面 should_add 可能再次触发，
+                    # 这是极端异常路径，可接受）
+                elif elapsed <= hard_timeout:
+                    # 未到硬上限：无条件跳过，防止重复下单
+                    return None
+                else:
+                    # 到达硬上限：先确认交易所侧是否还有在途订单
+                    has_open = bool(getattr(trade, "has_open_orders", False))
+                    if not has_open:
+                        # 再尝试通过 trade.amount 与 positions 总和做一次对账，
+                        # 若持仓数量明显大于本地记录，说明订单其实成交了但回调丢失，
+                        # 此时释放 pending 会再次下单，必须放弃本轮并保留 pending 让
+                        # order_filled 补记（或等下一轮 order_filled 补记后自然清理）。
+                        positions_now = self._get_grid_positions(trade)
+                        local_qty = sum(float(v.get("qty", 0) or 0) for v in positions_now.values())
+                        try:
+                            actual_qty = float(getattr(trade, "amount", 0) or 0)
+                        except (TypeError, ValueError):
+                            actual_qty = 0.0
+                        # 允许 1% 误差（手续费/精度）
+                        if actual_qty > local_qty * 1.01 + 1e-9:
+                            logger.warning(
+                                f"{GRID_TAG} pending_add 超时但持仓数量大于本地记录，"
+                                f"疑似回调丢失，保留 pending 等待对账 | "
+                                f"trade_id={trade.id} | actual_qty={actual_qty:.8f} | "
+                                f"local_qty={local_qty:.8f}"
+                            )
+                            return None
+
+                        logger.warning(
+                            f"{GRID_TAG} pending_add 超时且交易所无在途订单、无持仓增量，释放 | "
+                            f"trade_id={trade.id} | elapsed={elapsed:.1f}s"
+                        )
+                        self._pending_add.pop(trade.id, None)
+                        self._set(trade, "grid_pending_add", None)
+                        # 释放后不 return，允许本轮继续判断是否加仓
+                    else:
+                        # 仍有在途订单，继续等待
+                        logger.info(
+                            f"{GRID_TAG} pending_add 超时但仍有在途订单，继续等待 | "
+                            f"trade_id={trade.id} | elapsed={elapsed:.1f}s"
+                        )
+                        return None
+
+            grid_count = self._cfg_int(g, "grid_count", 20)
+
+            # max_open_grids 是独立的持仓格数上限，不再被 grid_count 钳制。
+            # 原因：trailing 平移后网格区间仍是 grid_count 格宽，但趋势行情中
+            # 价格会走出原区间，若持仓上限锁死在 grid_count，会在下跌/上涨
+            # 途中提前冻结加仓，网格退化为"固定 N 格后躺平"。
+            max_grids = self._cfg_int(g, "max_open_grids", 0)
+            if max_grids <= 0:
+                # 未显式配置时才回落到 grid_count，保持旧默认行为
+                max_grids = grid_count if grid_count > 0 else 20
+            # 兜底：至少 1 格；不设上限钳制，允许用户配置大于 grid_count
+            max_grids = max(1, max_grids)
+
+            if len(positions) >= max_grids:
+                return None
+
+            # 趋势暂停期间禁止新增仓位/重启首仓（看持久化标志，含滞回带），
+            # 但上面的减仓分支已经执行完毕。
+            if trend_blocked:
+                return None
+
+            # 锚定跟踪网格：加仓触发价 = 加仓锚点 ∓ 一个步长；减仓线仍以真实成交锚点计算。
+            # 加仓始终按加仓线执行，不受 trailing_up/trailing_down 控制；
+            # trailing 只决定价格越界时是否平移整个网格区间。
+            anchor_levels = self._grid_anchor_levels(trade, dyn_lower, dyn_upper)
+            if not anchor_levels:
+                return None
+            _, step, next_add_price, _ = anchor_levels
+
+            # 找出最边缘的 entry
+            all_entries = [float(v.get("entry", 0)) for v in positions.values() if "entry" in v]
+            if not all_entries: return None
+
+            # 加仓同样用可执行价复核：上一根收盘只作为信号参考，当前价必须
+            # 仍越过加仓线才下单，避免陈旧行情在偏离加仓线的位置成交。
+            add_price = executable_price
+            should_add = (
+                    (not self._is_short and add_price <= next_add_price)
+                    or (self._is_short and add_price >= next_add_price)
+            )
+            if not should_add:
+                return None
+
+            # ★ 加仓冷却：击穿加仓线但距上一次建仓/加仓成交不足冷却时间时忽略本次信号。
+            #   只 return 不更新 grid_last_fill_price / grid_next_add_price，
+            #   锚点保持上一次真实成交价；冷却结束后价格仍在线下则立刻补加，
+            #   冷却只是"暂缓"而非"跳过"。减仓不受冷却影响。
+            cooldown_min = self._cfg_float(g, "add_cooldown_minutes", 0.0)
+            if cooldown_min > 0:
+                last_fill_ts = self._get_float(trade, "grid_last_add_time", 0.0)
+                if last_fill_ts > 0:
+                    elapsed_min = (current_time.timestamp() - last_fill_ts) / 60.0
+                    if 0 <= elapsed_min < cooldown_min:
+                        return None
+
+            # ---- 极端行情防穿仓机制（仅记录跳空格数，不放大金额）----
+            # 计算当前价格距离最边缘建仓价跨了多少格，仅用于日志/风控提示
+            if not self._is_short:
+                lowest_entry = min(all_entries)
+                gap_count = max(0, int((lowest_entry - add_price) / step))
+            else:
+                highest_entry = max(all_entries)
+                gap_count = max(0, int((add_price - highest_entry) / step))
+
+            # 跳空时本根 K 线只加 1 格，金额固定 1 格，绝不放大
+            # 成交后由 order_filled 以实际成交价重新锚定基准
+            base_buy_usdt = self._calc_grid_add_amount(trade, add_price)
+            if base_buy_usdt <= 0 or pd.isna(base_buy_usdt):
+                return None
+
+            buy_usdt_per = base_buy_usdt
+            # Include the proposed order in the cap so one grid cannot overshoot it.
+            if self._grid_margin_limit_block(
+                    trade.pair, trade, add_price, buy_usdt_per
+            ):
+                return None
+
+            if gap_count > 1:
+                logger.info(
+                    f"{GRID_TAG} 检测到跳空 {gap_count} 格 | 本根K线仅加1格，"
+                    f"金额={buy_usdt_per:.2f}，成交后按实际价重新锚定"
+                )
+
+            # 可用余额保护：绝不允许单次加仓超过总资金的 80%，防止爆仓
+            available = self._available_stake()
+            if available > 0 and buy_usdt_per > available * 0.5:
+                logger.warning(
+                    f"{GRID_TAG} 极端行情！加仓金额过大，强制缩水 | 需要={buy_usdt_per:.2f} | 可用={available:.2f}")
+                buy_usdt_per = available * 0.5  # 强行砍半，保命要紧
+            if buy_usdt_per <= 0 or pd.isna(buy_usdt_per) or np.isinf(buy_usdt_per):
+                return None
+
+            # 可用余额保护
+            available = self._available_stake()
+            if available > 0 and buy_usdt_per > available * 0.8:
+                logger.warning(f"{GRID_TAG} 可用余额不足补格 | 需要={buy_usdt_per:.2f} | 可用={available:.2f}")
+                return None
+
+            add_qty = (buy_usdt_per * lev) / add_price if add_price > 0 else 0
+            if add_qty <= 0 or not np.isfinite(add_qty):
+                return None
+
+            # ★ 用时间戳作为新加仓的唯一 ID
+            new_idx = int(current_time.timestamp())
+            logger.info(
+                f"{GRID_TAG} {RED}▲ 触发线加仓{RESET} | "
+                f"{trade.pair} | 价格={add_price:.4f} | 保证金={buy_usdt_per:.2f}"
+            )
+
+            self._last_candle_str[trade.pair] = candle_str
+            self._pending_add = getattr(self, "_pending_add", {})
+            self._pending_add[trade.id] = {
+                "idx": [new_idx],
+                "timestamp": current_time.timestamp(),
+            }
+            self._set(
+                trade,
+                "grid_pending_add",
+                json.dumps(self._pending_add[trade.id], allow_nan=False),
+            )
+            return float(buy_usdt_per), f"grid_add_multi_{new_idx}"
+
+        except Exception as e:
+            logger.error(
+                f"{GRID_TAG} [交易对异常隔离] {trade.pair} 加减仓发生底层异常: {e} | "
+                f"已自动清理挂起状态，不影响其他交易对。"
+            )
+            # 清理挂起的减仓状态（避免下一根 K 线进入 pending 死循环）
+            if trade.id in self._pending_reduce:
+                self._pending_reduce.pop(trade.id, None)
+            self._set(trade, "grid_pending_reduce", [])
+            # 清理挂起的加仓状态
+            if trade.id in self._pending_add:
+                self._pending_add.pop(trade.id, None)
+            self._set(trade, "grid_pending_add", None)
+            # 清理碎片全平重试锁
+            self._clear_full_reduce_retry(trade)
+            return None
+
+    # ============================================================
+    # 订单成交回调
+    # ============================================================
+    def order_filled(self, pair, trade, order, current_time, **kwargs):
+        try:
+            super().order_filled(pair, trade, order, current_time, **kwargs)
+        except Exception:
+            pass
+
+        try:
+            if order.ft_order_side not in (self._entry_order_side, self._exit_order_side):
+                return
+            raw_reason = (
+                    getattr(order, "ft_order_reason", None)
+                    or getattr(order, "ft_order_tag", None)
+                    or ""
+            )
+            reason = str(raw_reason).strip().lower()
+            entry_price = float(getattr(order, "average", None) or trade.open_rate or 0.0)
+            qty = self._order_filled_quantity(order)
+
+            try:
+                lev = float(getattr(trade, 'leverage', 1.0) or 1.0)
+                if not np.isfinite(lev) or lev <= 0:
+                    lev = 1.0
+            except (TypeError, ValueError):
+                lev = 1.0
+
+            margin = (entry_price * qty) / lev
+
+            logger.info(
+                f"{GRID_TAG} 成交杠杆校验 | "
+                f"Pair={trade.pair} | "
+                f"实际杠杆={lev:.2f}x | "
+                f"成交价={entry_price:.4f} | "
+                f"成交数量={qty:.6f} | "
+                f"保证金={margin:.4f} USDT"
+            )
+            candle_str = self._get_candle_str(current_time)
+            is_manual_entry = reason.startswith("force_entry") or reason.startswith("forceenter")
+            is_manual_exit = reason.startswith("force_exit") or reason.startswith("forceexit")
+            combo_exit_reason = (
+                self._combo_exit_reason(trade.id)
+                if is_manual_exit and order.ft_order_side == self._exit_order_side
+                else None
+            )
+
+            # ---- A. 首仓成交 ----
+            if not self._get_bool(trade, "grid_n_initialized", False) and order.ft_order_side == self._entry_order_side:
+                target_leverage = float(self.config.get("leverage", 5.0) or 5.0)
+                actual_leverage = float(getattr(trade, "leverage", 1.0) or 1.0)
+                is_dry_run = bool(self.config.get("dry_run", False))
+
+                if is_dry_run and abs(actual_leverage - target_leverage) > 0.01:
+                    # dry_run 下模拟撮合不受交易所限制，强制对齐到目标杠杆
+                    logger.warning(
+                        f"{GRID_TAG} ⚠️ 干跑模式杠杆不一致，强制对齐 | "
+                        f"Pair={trade.pair} | 目标={target_leverage}x | 原始={actual_leverage}x"
+                    )
+                    trade.leverage = target_leverage
+                    try:
+                        trade.save()
+                    except Exception:
+                        pass
+                    lev = target_leverage
+                elif not is_dry_run and abs(actual_leverage - target_leverage) > 0.01:
+                    # 实盘：以交易所真实杠杆为准，不篡改 trade.leverage
+                    logger.warning(
+                        f"{GRID_TAG} ⚠️ 实盘杠杆与配置不一致，以交易所实际为准 | "
+                        f"Pair={trade.pair} | 配置={target_leverage}x | 实际={actual_leverage}x | "
+                        f"所有保证金/清算价计算将基于实际杠杆"
+                    )
+                    lev = actual_leverage
+                else:
+                    lev = actual_leverage
+                    logger.info(
+                        f"{GRID_TAG} ✅ 首仓杠杆正常 | {trade.pair} | {actual_leverage}x"
+                    )
+
+                margin = (entry_price * qty) / lev
+
+                # 由于是动态网格，用时间戳作为首仓 ID
+                idx = int(current_time.timestamp())
+
+                positions = self._get_grid_positions(trade)
+                positions[str(int(idx))] = {"entry": entry_price, "qty": qty}
+                self._set_grid_positions(trade, positions)
+                self._set(trade, "grid_n_initialized", True)
+                self._clear_bot_grid_pending_level(trade.pair)
+                self._set(trade, "grid_entry_candle", candle_str)
+                self._set(
+                    trade,
+                    "grid_entry_guard_until",
+                    self._safe_int(current_time.timestamp()) + max(
+                        self._cfg_int(self._grid_cfg(), "cooldown_seconds", 60),
+                        60,
+                    ),
+                )
+                self._set(trade, "grid_pending_add", None)
+                self._set(trade, "grid_pending_reduce", [])
+                self._set(trade, "grid_allow_restart", False)
+                self._set(trade, "grid_trailing_candle", None)
+                self._set(trade, "grid_realized_profit", 0.0)
+                self._clear_full_exit_fallback(trade)
+                # ★ 动态加仓步长：首仓计为 1 格持仓风险
+                self._set(trade, "grid_add_streak", 1)
+                # ★ 加仓冷却：记录最近一次建仓/加仓成交时间
+                self._set(trade, "grid_last_add_time", current_time.timestamp())
+                self._refresh_vol_step_factor(trade, current_time)
+                g = self._grid_cfg()
+                # 动态白名单新币优先使用后端预取的专属区间
+                historical_bounds = self._historical_bounds_at(pair, current_time)
+                runtime_lower, runtime_upper = (
+                        historical_bounds or self._runtime_grid_bounds(trade.pair)
+                )
+                self._set(trade, "grid_dyn_lower", runtime_lower)
+                self._set(trade, "grid_dyn_upper", runtime_upper)
+                step = self._get_grid_step_for_bounds(runtime_lower, runtime_upper)
+                next_add = self._grid_next_add_price(trade, entry_price, step)
+                self._set(trade, "grid_last_fill_price", entry_price)
+                self._set(trade, "grid_add_anchor_price", entry_price)
+                self._set(trade, "grid_reduce_anchor_price", entry_price)
+                self._set(trade, "grid_next_add_price", next_add)
+                self._set(
+                    trade,
+                    "grid_next_reduce_price",
+                    self._grid_tp_price(entry_price, trade) if step > 0 else entry_price,
+                )
+                self._set_bot_grid_runtime(
+                    runtime_lower,
+                    runtime_upper,
+                    pair=trade.pair,
+                    last_fill_price=entry_price,
+                    add_anchor_price=entry_price,
+                    reduce_anchor_price=entry_price,
+                    fill_token=f"{int(current_time.timestamp())}:{getattr(order, 'order_id', '')}",
+                    next_add_price=next_add,
+                    next_reduce_price=(
+                        self._grid_tp_price(entry_price, trade)
+                    ),
+                    **self._runtime_action_levels(trade, runtime_lower, runtime_upper),
+                )
+
+                self._record_chart_marker(
+                    event_type="manual_entry" if is_manual_entry else "grid_entry",
+                    pair=pair, trade_id=trade.id,
+                    side=self._side_str, price=entry_price, amount=margin,
+                    current_time=current_time,
+                    message=("手动开仓" if is_manual_entry else f"网格首仓 价格{entry_price:.4f}"),
+                    candle_time=current_time
+                )
+                logger.info(f"[STRATEGY] [ENTRY] {GRID_TAG} ▶ 首仓成交 | 价格={entry_price:.4f} | 杠杆={lev}x")
+                return
+
+            # ---- B. 加仓成交 ----
+            if reason.startswith("grid_add_lv") or reason.startswith("grid_add_multi_"):
+                try:
+                    if reason.startswith("grid_add_lv"):
+                        idx_list = [int(reason[len("grid_add_lv"):])]
+                    else:
+                        tail = reason[len("grid_add_multi_"):]
+                        idx_list = [int(x) for x in tail.split(",") if x != ""]
+                except Exception:
+                    logger.error(f"{GRID_TAG} 无法解析加仓 reason={reason}")
+                    return
+                if not idx_list: return
+                if qty <= 0 or entry_price <= 0 or not np.isfinite(qty) or not np.isfinite(entry_price):
+                    return
+
+                per_qty = qty / len(idx_list)
+                for i in idx_list:
+                    self._add_grid_position(trade, i, entry_price, per_qty)
+
+                # ★ 动态加仓步长：每格加仓 +1，供步长系数使用
+                streak = self._get_int(trade, "grid_add_streak", 0) + len(idx_list)
+                self._set(trade, "grid_add_streak", streak)
+                # ★ 加仓冷却：记录最近一次加仓成交时间
+                self._set(trade, "grid_last_add_time", current_time.timestamp())
+                self._refresh_vol_step_factor(trade, current_time)
+
+                self._pending_add.pop(trade.id, None)
+                self._set(trade, "grid_pending_add", None)
+
+                # ★ 必须先读取，再计算
+                runtime_lower = self._get_float(
+                    trade, "grid_dyn_lower",
+                    self._cfg_float(self._grid_cfg(), "lower_price", 0.0),
+                )
+                runtime_upper = self._get_float(
+                    trade, "grid_dyn_upper",
+                    self._cfg_float(self._grid_cfg(), "upper_price", 0.0),
+                )
+                step = self._get_grid_step_for_bounds(runtime_lower, runtime_upper)
+
+                if step > 0:
+                    next_add = self._grid_next_add_price(trade, entry_price, step)
+                else:
+                    next_add = entry_price
+                self._set(trade, "grid_last_fill_price", entry_price)
+                self._set(trade, "grid_add_anchor_price", entry_price)
+                self._set(trade, "grid_reduce_anchor_price", entry_price)
+                self._set(trade, "grid_next_add_price", next_add)
+                self._set(
+                    trade,
+                    "grid_next_reduce_price",
+                    self._grid_tp_price(entry_price, trade) if step > 0 else entry_price,
+                )
+
+                self._set_bot_grid_runtime(
+                    runtime_lower,
+                    runtime_upper,
+                    pair=trade.pair,
+                    last_fill_price=entry_price,
+                    add_anchor_price=entry_price,
+                    reduce_anchor_price=entry_price,
+                    fill_token=f"{int(current_time.timestamp())}:{getattr(order, 'order_id', '')}",
+                    next_add_price=next_add,
+                    next_reduce_price=self._grid_tp_price(entry_price, trade),
+                    **self._runtime_action_levels(trade, runtime_lower, runtime_upper),
+                )
+
+                grid_str = ",".join([str(i) for i in idx_list])
+                self._record_chart_marker(
+                    event_type="grid_add",  # ✅ 改回加仓
+                    pair=pair,
+                    trade_id=trade.id,
+                    side=self._side_str,
+                    price=entry_price,  # ✅ 加仓用 entry_price
+                    amount=margin,
+                    current_time=current_time,
+                    message=f"网格加仓 价格{entry_price:.2f}",  # ✅ 文案改回加仓
+                    candle_time=current_time
+                )
+                logger.info(
+                    f"[STRATEGY] [ADD] {GRID_TAG} ▲ 真实加仓成交 | 价格={entry_price:.4f} | "
+                    f"金额={margin:.2f} | ID={idx_list} | 每格qty={per_qty:.6f}"
+                )
+
+            # ---- C. 减仓成交 ----
+            elif reason.startswith("grid_reduce_full") or reason.startswith("grid_reduce_tail_cleanup"):
+                filled_price = entry_price
+                is_tail_cleanup = reason.startswith("grid_reduce_tail_cleanup")
+                self._clear_full_reduce_retry(trade)
+                self._clear_full_exit_fallback(trade)
+                self._set(trade, "grid_pending_reduce", [])
+                self._set(trade, "grid_deferred_reduce", [])
+
+                # ★ 趋势过滤：减仓成交后标记（触发复位）
+                if self._get_bool(trade, "trend_paused", False):
+                    self._set(trade, "reduced_since_pause", True)
+                    logger.info(f"{GRID_TAG} 减仓触发，标记趋势过滤恢复 | Pair={trade.pair}")
+
+                # ★ 尾仓整笔平仓前先按分格口径累加已实现盈亏，避免单币止盈少算
+                _rp = self._get_grid_positions(trade)
+                if _rp:
+                    _fee_rate = float(getattr(trade, "fee_close", 0.0005) or 0.0005) + float(
+                        getattr(trade, "fee_open", 0.0005) or 0.0005
+                    )
+                    _realized = 0.0
+                    for _slot in _rp.values():
+                        if not isinstance(_slot, dict):
+                            continue
+                        _e = float(_slot.get("entry", 0.0) or 0.0)
+                        _q = float(_slot.get("qty", 0.0) or 0.0)
+                        if _e <= 0 or _q <= 0:
+                            continue
+                        _gross = (filled_price - _e) * _q if not self._is_short else (_e - filled_price) * _q
+                        _realized += _gross - (_e + filled_price) * _q * (_fee_rate / 2.0)
+                    if np.isfinite(_realized):
+                        self._set(
+                            trade, "grid_realized_profit",
+                            self._get_float(trade, "grid_realized_profit", 0.0) + _realized,
+                        )
+                self._set_grid_positions(trade, {})
+                # ★ 动态加仓步长：尾仓全平后完全复位
+                self._set(trade, "grid_add_streak", 0)
+                # ★ 趋势过滤：尾仓全平后清除暂停状态
+                self._clear_trend_pause(trade)
+
+                actual_amount = float(getattr(trade, "amount", 0) or 0)
+                remaining_after = max(0.0, actual_amount - float(qty))
+                flat_tol = max(1e-8, abs(actual_amount) * 1e-9)
+                is_trade_closed = not bool(getattr(trade, "is_open", True))
+                order_status = str(getattr(order, "status", "") or "").lower()
+                is_order_closed = order_status in ("closed", "filled") and remaining_after <= flat_tol
+
+                is_flat = (
+                        actual_amount <= 1e-12
+                        or remaining_after <= flat_tol
+                        or is_trade_closed
+                        or is_order_closed
+                )
+
+                self._set(trade, "grid_allow_restart", is_flat)
+                self._set(trade, "grid_cleanup_pending", not is_flat)
+
+                if is_flat:
+                    _g = self._grid_cfg()
+                    if self._whitelist_refresh_on_close_enabled():
+                        logger.info(
+                            f"{GRID_TAG} 🏁 {'尾仓清理' if is_tail_cleanup else '碎片尾仓整笔平仓'}后已 flat，"
+                            f"触发动态白名单扫描 | "
+                            f"closed_pair={trade.pair}"
+                        )
+                        self._trigger_dynamic_whitelist_scan(trade, current_time=current_time)
+                else:
+                    logger.warning(
+                        f"{GRID_TAG} 碎片尾仓整笔平仓已提交，但暂未确认完全 flat | "
+                        f"pair={trade.pair} | actual_amount={actual_amount:.8f} | "
+                        f"qty={qty:.8f} | remaining_after={remaining_after:.8f} | "
+                        f"is_open={getattr(trade, 'is_open', True)} | status={order_status}"
+                    )
+
+                self._record_chart_marker(
+                    event_type="exit_fill", pair=pair, trade_id=trade.id,
+                    side=self._side_str, price=entry_price, amount=margin,
+                    current_time=current_time,
+                    message="网格尾仓清理" if is_tail_cleanup else "尾仓全平",
+                    candle_time=current_time
+                )
+                cleanup_desc = "最后一格尾仓清理" if is_tail_cleanup else "碎片尾仓整笔平仓"
+                logger.info(f"{GRID_TAG} ✖ {cleanup_desc}成交 | 价格={entry_price:.4f}")
+
+            elif reason.startswith("grid_reduce_multi"):
+                self._clear_full_reduce_retry(trade)
+                pending_reduce_set = self._pending_reduce.pop(trade.id, set())
+                filled_price = entry_price
+
+                # ★ 趋势过滤：减仓成交后标记（触发复位）
+                if self._get_bool(trade, "trend_paused", False):
+                    self._set(trade, "reduced_since_pause", True)
+                    logger.info(f"{GRID_TAG} 减仓触发，标记趋势过滤恢复 | Pair={trade.pair}")
+
+                positions = self._get_grid_positions(trade)
+                # 在 grid_reduce_multi 分支中，遍历 pending_reduce_set 移除格位时同步累计已实现利润：
+                batch_realized_pnl = 0.0
+                fee_rate = float(getattr(trade, "fee_close", 0.0005) or 0.0005) + float(
+                    getattr(trade, "fee_open", 0.0005) or 0.0005
+                )
+
+                # ★ 按实际成交数量占待平格子总数量的比例扣减。
+                # 减仓数量由 stake→qty 换算并经交易所精度截断，通常与格子记账数量
+                # 不完全一致；整格移除会造成账本数量漂移，比例扣减可保留残差格位。
+                pending_slots = {}
+                total_slot_qty = 0.0
+                for idx in pending_reduce_set:
+                    slot = positions.get(str(int(idx)))
+                    if isinstance(slot, dict):
+                        s_qty = float(slot.get("qty", 0.0) or 0.0)
+                        if s_qty > 0 and np.isfinite(s_qty):
+                            pending_slots[int(idx)] = slot
+                            total_slot_qty += s_qty
+                try:
+                    filled_qty = float(qty)
+                except (TypeError, ValueError):
+                    filled_qty = 0.0
+                if total_slot_qty > 0 and filled_qty > 0:
+                    scale = min(filled_qty / total_slot_qty, 1.0)
+                else:
+                    scale = 1.0
+                if not np.isfinite(scale) or scale <= 0:
+                    scale = 1.0
+
+                try:
+                    _rd_min_qty, _, _ = self._get_amount_limits(trade)
+                    _rd_min_qty = float(_rd_min_qty or 0.0)
+                except Exception:
+                    _rd_min_qty = 0.0
+
+                for idx, slot in pending_slots.items():
+                    s_entry = float(slot.get("entry", 0.0) or 0.0)
+                    s_qty = float(slot.get("qty", 0.0) or 0.0)
+                    if s_entry <= 0 or s_qty <= 0:
+                        positions.pop(str(idx), None)
+                        continue
+                    closed_qty = s_qty * scale
+                    remaining_qty = s_qty - closed_qty
+                    gross = (s_entry - filled_price) * closed_qty if self._is_short else (
+                                                                                                 filled_price - s_entry) * closed_qty
+                    est_fee = (s_entry + filled_price) * closed_qty * (fee_rate / 2.0)
+                    batch_realized_pnl += (gross - est_fee)
+                    # 尘埃残量（低于交易所最小数量、或不足原格 0.5%）不再留账：
+                    # 残渣格会被 deferred 机制反复并入减仓批次，最终触发
+                    # "最近格覆盖全部持仓"护栏造成死锁。
+                    is_dust = (
+                            remaining_qty <= 1e-12
+                            or (_rd_min_qty > 0 and remaining_qty < _rd_min_qty)
+                            or remaining_qty <= s_qty * 0.005
+                    )
+                    if is_dust:
+                        positions.pop(str(idx), None)
+                    else:
+                        new_slot = dict(slot)
+                        new_slot["qty"] = remaining_qty
+                        positions[str(idx)] = new_slot
+
+                prev_realized = self._get_float(trade, "grid_realized_profit", 0.0)
+                self._set(trade, "grid_realized_profit", prev_realized + batch_realized_pnl)
+
+                self._set_grid_positions(trade, positions)
+                self._set(trade, "grid_pending_reduce", [])
+                self._pending_reduce.pop(trade.id, None)
+                self._set(
+                    trade,
+                    "grid_deferred_reduce",
+                    sorted(
+                        idx
+                        for idx in pending_reduce_set
+                        if str(int(idx)) in positions
+                        and float(
+                            (positions.get(str(int(idx))) or {}).get("qty", 0.0) or 0.0
+                        )
+                        > max(1e-12, _rd_min_qty)
+                    ),
+                )
+
+                removed_grid_count = sum(
+                    1 for idx in pending_slots if str(idx) not in positions
+                )
+                # Only decrement the add streak when a grid slot was fully closed.
+                if positions:
+                    streak = max(
+                        0,
+                        self._get_int(trade, "grid_add_streak", 0) - removed_grid_count,
+                    )
+                    self._set(trade, "grid_add_streak", streak)
+                else:
+                    self._set(trade, "grid_add_streak", 0)
+
+                if not positions:
+                    actual_amount = float(getattr(trade, "amount", 0) or 0)
+                    remaining_after = max(0.0, actual_amount - float(qty))
+                    is_trade_closed = not bool(getattr(trade, "is_open", True))
+                    order_status = str(getattr(order, "status", "") or "").lower()
+                    is_order_closed = order_status in ("closed", "filled") and remaining_after <= 1e-8
+
+                    if actual_amount <= 1e-12 or remaining_after <= 1e-8 or is_trade_closed or is_order_closed:
+                        logger.info(f"{GRID_TAG} 🏁 当前所有网格已平仓，等待后续 K 线继续操作。")
+                        self._set(trade, "grid_allow_restart", True)
+                        self._set(trade, "grid_cleanup_pending", False)
+
+                        _g = self._grid_cfg()
+                        if self._whitelist_refresh_on_close_enabled():
+                            logger.info(
+                                f"{GRID_TAG} 🏁 网格自动全平完成，触发动态白名单扫描 | "
+                                f"closed_pair={trade.pair}"
+                            )
+                            self._trigger_dynamic_whitelist_scan(trade, current_time=current_time)
+                        else:
+                            logger.info(f"{GRID_TAG} 动态白名单未启用，网格全平后允许同 pair 重启")
+                    else:
+                        logger.warning(
+                            f"{GRID_TAG} 网格记录已空，但交易实际剩余数量="
+                            f"{actual_amount:.8f}，等待清理实际仓位。"
+                        )
+                        self._set(trade, "grid_allow_restart", False)
+                        self._set(trade, "grid_cleanup_pending", True)
+                else:
+                    self._set(trade, "grid_allow_restart", False)
+
+                runtime_lower = self._get_float(
+                    trade, "grid_dyn_lower",
+                    self._cfg_float(self._grid_cfg(), "lower_price", 0.0),
+                )
+                runtime_upper = self._get_float(
+                    trade, "grid_dyn_upper",
+                    self._cfg_float(self._grid_cfg(), "upper_price", 0.0),
+                )
+                # 真实减仓成交：按 grid_mode 统一更新加仓/减仓锚点。
+                # 减仓锚点始终是下一剩余格 entry，避免亏损止盈。
+                self._apply_reduce_anchor_update(
+                    trade, filled_price, positions, runtime_lower, runtime_upper
+                )
+
+                logger.info(
+                    f"[STRATEGY] [REDUCE] {GRID_TAG} ▼ 真实减仓成交 | 价格={filled_price:.4f} | "
+                    f"金额={margin:.2f} | 格位={sorted(pending_reduce_set)} | "
+                    f"扣减比例={scale:.4f} | 已实现(分格口径)={batch_realized_pnl:+.4f} USDT"
+                )
+
+                # ★ 新增：记录网格减仓的图表标记
+                self._record_chart_marker(
+                    event_type="grid_reduce",  # 我们新增一种事件类型
+                    pair=pair,
+                    trade_id=trade.id,
+                    side=self._side_str,
+                    price=filled_price,
+                    amount=margin,
+                    current_time=current_time,
+                    message=f"网格减仓 价格{filled_price:.2f}",
+                    candle_time=current_time
+                )
+
+            # ---- D. 网格状态已清空后的实际数量清理 ----
+            elif reason.startswith("grid_reduce_cleanup"):
+                self._clear_full_reduce_retry(trade)
+                self._clear_full_exit_fallback(trade)
+                self._pending_reduce.pop(trade.id, None)
+                self._pending_add.pop(trade.id, None)
+                self._set(trade, "grid_positions", "{}")
+                self._set(trade, "grid_pending_reduce", [])
+                self._set(trade, "grid_deferred_reduce", [])
+                self._set(trade, "grid_pending_add", None)
+                # ★ 动态加仓步长：残余仓位清理后复位
+                self._set(trade, "grid_add_streak", 0)
+                actual_amount = float(getattr(trade, "amount", 0) or 0)
+                remaining_after = max(0.0, actual_amount - float(qty))
+                flat_tol = max(1e-8, abs(actual_amount) * 1e-9)
+                is_trade_closed = not bool(getattr(trade, "is_open", True))
+                order_status = str(getattr(order, "status", "") or "").lower()
+                is_order_closed = order_status in ("closed", "filled") and remaining_after <= flat_tol
+                is_flat = (
+                        actual_amount <= 1e-12
+                        or remaining_after <= flat_tol
+                        or is_trade_closed
+                        or is_order_closed
+                )
+                self._set(trade, "grid_allow_restart", is_flat)
+                self._set(trade, "grid_cleanup_pending", not is_flat)
+                # ★ 新增：清理残余仓位后若已 flat，触发扫描
+                if is_flat:
+                    _g = self._grid_cfg()
+                    if self._whitelist_refresh_on_close_enabled():
+                        logger.info(
+                            f"{GRID_TAG} 🏁 清理残余仓位完成并已 flat，触发动态白名单扫描 | "
+                            f"closed_pair={trade.pair}"
+                        )
+                        self._trigger_dynamic_whitelist_scan(trade, current_time=current_time)
+                logger.info(
+                    f"[STRATEGY] [REDUCE] {GRID_TAG} ▼ 清理残余实际仓位成交 | "
+                    f"价格={entry_price:.4f} | 剩余数量={actual_amount:.8f}"
+                )
+                self._record_chart_marker(
+                    event_type="exit_fill", pair=pair, trade_id=trade.id,
+                    side=self._side_str, price=entry_price, amount=margin,
+                    current_time=current_time, message="网格平仓",
+                    candle_time=current_time
+                )
+
+                # ---- E1. 单交易对整体止盈全平 ----
+            elif reason == "grid_pair_tp":
+                self._clear_full_reduce_retry(trade)
+                self._pending_reduce.pop(trade.id, None)
+                self._pending_add.pop(trade.id, None)
+                self._set(trade, "grid_pending_reduce", [])
+                self._set(trade, "grid_deferred_reduce", [])
+                self._set(trade, "grid_pending_add", None)
+
+                actual_amount = float(getattr(trade, "amount", 0) or 0)
+                remaining_after = max(0.0, actual_amount - float(qty))
+                is_trade_closed = not bool(getattr(trade, "is_open", True))
+                order_status = str(getattr(order, "status", "") or "").lower()
+                is_order_closed = order_status in ("closed", "filled") and remaining_after <= 1e-8
+                is_flat = (
+                        actual_amount <= 1e-12
+                        or remaining_after <= 1e-8
+                        or is_trade_closed
+                        or is_order_closed
+                )
+
+                if is_flat:
+                    self._set_grid_positions(trade, {})
+                    self._set(trade, "grid_realized_profit", 0.0)
+                    # ★ 动态加仓步长：单币止盈全平后完全复位
+                    self._set(trade, "grid_add_streak", 0)
+                    self._set(trade, "grid_allow_restart", True)
+                    self._set(trade, "grid_cleanup_pending", False)
+                else:
+                    # 仅部分成交/未完全 flat 时：保留清理标记，不提前丢掉已实现利润统计
+                    self._set(trade, "grid_allow_restart", False)
+                    self._set(trade, "grid_cleanup_pending", True)
+
+                self._record_chart_marker(
+                    event_type="exit_fill",
+                    pair=pair,
+                    trade_id=trade.id,
+                    side=self._side_str,
+                    price=entry_price,
+                    amount=margin,
+                    current_time=current_time,
+                    message=f"单币止盈全平 价格{entry_price:.4f}",
+                    candle_time=current_time,
+                )
+                logger.info(
+                    f"[STRATEGY] [PAIR_TP] {GRID_TAG} 🎯 单交易对止盈全平成交 | "
+                    f"{trade.pair} | 价格={entry_price:.4f} | flat={is_flat} | status={order_status}"
+                )
+
+                if is_flat:
+                    _g = self._grid_cfg()
+                    if self._whitelist_refresh_on_close_enabled():
+                        logger.info(
+                            f"{GRID_TAG} 🎯 单币止盈全平完成，触发动态白名单扫描 | closed_pair={trade.pair}"
+                        )
+                        self._trigger_dynamic_whitelist_scan(trade, current_time=current_time)
+
+            # ---- E. 整体止损 ----
+            elif reason.startswith("grid_stop"):
+                self._record_chart_marker(
+                    event_type="stop_loss", pair=pair, trade_id=trade.id,
+                    side=self._side_str, price=entry_price, amount=margin,
+                    current_time=current_time, message="网格整体止损", candle_time=candle_str
+                )
+                logger.info(f"{GRID_TAG} ✖ 整体止损成交 | 价格={entry_price:.4f}")
+                self._set(trade, "grid_positions", "{}")
+                self._set(trade, "grid_deferred_reduce", [])
+                self._set(trade, "grid_stopped", True)
+                # ★ 动态加仓步长：整体止损后完全复位
+                self._set(trade, "grid_add_streak", 0)
+                self._set(trade, "grid_allow_restart", False)
+                self._pending_add.pop(trade.id, None)
+                self._pending_reduce.pop(trade.id, None)
+
+            elif is_manual_entry and order.ft_order_side == self._entry_order_side:
+                self._record_chart_marker(
+                    event_type="manual_add", pair=pair, trade_id=trade.id,
+                    side=self._side_str, price=entry_price, amount=margin,
+                    current_time=current_time, message="手动加仓",
+                    candle_time=current_time
+                )
+            elif (is_manual_exit or combo_exit_reason) and order.ft_order_side == self._exit_order_side:
+                self._set(trade, "grid_deferred_reduce", [])
+                trade_amount = float(getattr(trade, "amount", 0) or 0)
+                positions_before = self._get_grid_positions(trade)
+                grid_qty_before = sum(
+                    float(v.get("qty", 0) or 0) for v in positions_before.values()
+                )
+                order_status = str(getattr(order, "status", "") or "").lower()
+                is_trade_closed = not bool(getattr(trade, "is_open", True))
+
+                # 全平判定：交易已关闭、剩余持仓接近 0，或本次成交量覆盖了原网格总数量
+                remaining_after_fill = max(0.0, trade_amount - float(qty))
+                is_full_exit = (
+                        is_trade_closed
+                        or trade_amount <= 1e-12
+                        or (order_status in ("closed", "filled") and remaining_after_fill <= 1e-8)
+                        or (grid_qty_before > 0 and qty >= grid_qty_before * 0.99)
+                )
+
+                self._record_chart_marker(
+                    event_type="manual_exit" if is_full_exit else "manual_reduce",
+                    pair=pair,
+                    trade_id=trade.id,
+                    side=self._side_str,
+                    price=entry_price,
+                    amount=margin,
+                    current_time=current_time,
+                    message="手动平仓" if is_full_exit else "手动减仓",
+                    candle_time=current_time,
+                )
+
+                if is_full_exit and combo_exit_reason:
+                    logger.info(
+                        f"{GRID_TAG} 🏁 联合止盈全仓平仓完成 | reason={combo_exit_reason} | "
+                        "等待后端确认对冲两侧平仓并统一换币"
+                    )
+                elif is_full_exit:
+                    logger.info(f"{GRID_TAG} 🏁 检测到手动全仓平仓完成，触发重启和动态白名单扫描")
+                if is_full_exit:
+                    self._set(trade, "grid_allow_restart", True)
+                    self._set(trade, "grid_cleanup_pending", False)
+                    self._clear_full_exit_fallback(trade)
+                    self._set_grid_positions(trade, {})
+                    # ★ 动态加仓步长：手动全平后完全复位
+                    self._set(trade, "grid_add_streak", 0)
+                    self._set(trade, "grid_pending_reduce", [])
+                    self._set(trade, "grid_deferred_reduce", [])
+                    self._set(trade, "grid_pending_add", None)
+                    self._pending_reduce.pop(trade.id, None)
+                    self._pending_add.pop(trade.id, None)
+                    self._clear_full_reduce_retry(trade)
+                    if combo_exit_reason:
+                        self._clear_combo_exit_reason(trade.id)
+
+                    if not combo_exit_reason:
+                        if self._whitelist_refresh_on_close_enabled():
+                            self._trigger_dynamic_whitelist_scan(trade, current_time=current_time)
+                        else:
+                            logger.info(f"{GRID_TAG} 动态白名单未启用，手动平仓后等待下次信号")
+                else:
+                    # ★ 手动部分减仓：按 FIFO 扣减 grid_positions，保留剩余格位原 entry 以维持原网格止盈价
+                    rem_to_deduct = max(0.0, float(qty))
+                    positions = self._get_grid_positions(trade)
+                    if positions and rem_to_deduct > 0:
+                        sorted_keys = sorted(positions.keys(), key=lambda x: int(x))
+                        updated_positions = {}
+                        for k in sorted_keys:
+                            v = positions[k]
+                            try:
+                                p_entry = float(v.get("entry", 0.0))
+                                p_qty = float(v.get("qty", 0.0))
+                            except (TypeError, ValueError):
+                                continue
+                            if p_entry <= 0 or p_qty <= 0:
+                                continue
+
+                            if rem_to_deduct <= 0:
+                                new_v = dict(v)
+                                new_v["entry"] = p_entry
+                                new_v["qty"] = p_qty
+                                updated_positions[k] = new_v
+                            elif rem_to_deduct >= p_qty - 1e-12:
+                                rem_to_deduct = max(0.0, rem_to_deduct - p_qty)
+                                # 该格已扣完，移除
+                            else:
+                                left_qty = max(0.0, p_qty - rem_to_deduct)
+                                rem_to_deduct = 0.0
+                                if left_qty > 1e-12:
+                                    new_v = dict(v)
+                                    new_v["entry"] = p_entry
+                                    new_v["qty"] = left_qty
+                                    updated_positions[k] = new_v
+
+                        # 若扣完后交易所实际持仓仍大于 0 但格位字典变空，兜底挂一个以当前均价/首格为锚点的格位，避免后续走进 empty positions 分支
+                        # 如果 trade.amount 还没减掉本次成交的 qty（即 trade_amount 仍约等于扣减前总量），则剩余量应为 trade_amount - qty
+                        raw_after = float(getattr(trade, "amount", 0) or 0)
+                        total_before_deduct = sum(float(v.get("qty", 0) or 0) for v in positions.values())
+                        if raw_after > 0 and total_before_deduct > 0 and abs(
+                                raw_after - total_before_deduct) <= total_before_deduct * 0.02:
+                            actual_after = max(0.0, raw_after - float(qty))
+                        else:
+                            actual_after = raw_after
+
+                        if not updated_positions and actual_after > 0:
+                            fallback_entry = (
+                                entry_price
+                                if entry_price > 0
+                                else float(getattr(trade, "open_rate", 0.0) or 0.0)
+                            )
+                            if fallback_entry > 0:
+                                updated_positions[str(int(current_time.timestamp()))] = {
+                                    "entry": fallback_entry,
+                                    "qty": actual_after,
+                                }
+                        self._set_grid_positions(trade, updated_positions)
+
+                        # ★ 动态加仓步长：手动部分减仓同样回退一阶加仓计数
+                        streak = max(0, self._get_int(trade, "grid_add_streak", 0) - 1)
+                        self._set(trade, "grid_add_streak", streak)
+
+                        # 清理可能残留的待减仓状态，让下一根 K 线按最新 positions 重新评估止盈
+                        self._pending_reduce.pop(trade.id, None)
+                        self._set(trade, "grid_pending_reduce", [])
+                        self._clear_full_reduce_retry(trade)
+
+                        runtime_lower = self._get_float(
+                            trade,
+                            "grid_dyn_lower",
+                            self._cfg_float(self._grid_cfg(), "lower_price", 0.0),
+                        )
+                        runtime_upper = self._get_float(
+                            trade,
+                            "grid_dyn_upper",
+                            self._cfg_float(self._grid_cfg(), "upper_price", 0.0),
+                        )
+                        # 真实减仓成交：按 grid_mode 统一更新加仓/减仓锚点。
+                        self._apply_reduce_anchor_update(
+                            trade, entry_price, updated_positions,
+                            runtime_lower, runtime_upper,
+                        )
+                        logger.info(
+                            f"{GRID_TAG} 手动部分减仓已同步网格账本 | 减仓数量={qty:.6f} | "
+                            f"剩余格位数={len(updated_positions)} | 实际持仓={actual_after:.6f}"
+                        )
+        except Exception:
+            logger.exception(f"{GRID_TAG} order_filled 网格记录失败")
+
+    # ============================================================
+    # 订单撤销 / 拒绝（失败直接释放 Pending，无锁仓）
+    # ============================================================
+    def order_cancelled(self, pair, trade, order, current_time, **kwargs):
+        try:
+            super().order_cancelled(pair, trade, order, current_time, **kwargs)
+        except Exception:
+            pass
+        if trade.id in self._pending_reduce:
+            self._pending_reduce.pop(trade.id, None)
+            self._set(trade, "grid_pending_reduce", [])
+            self._set(trade, "grid_deferred_reduce", [])
+        self._clear_full_exit_fallback(trade)
+        reason = str(getattr(order, "ft_order_tag", None) or "").strip().lower()
+        if reason.startswith(("grid_reduce_full", "grid_reduce_tail_cleanup", "grid_reduce_cleanup")):
+            self._schedule_full_reduce_retry(trade, current_time, 60)
+        else:
+            self._clear_full_reduce_retry(trade)
+        if trade.id in self._pending_add:
+            self._pending_add.pop(trade.id, None)
+            self._set(trade, "grid_pending_add", None)
+
+    def order_rejected(self, pair, trade, order, current_time, **kwargs):
+        try:
+            super().order_rejected(pair, trade, order, current_time, **kwargs)
+        except Exception:
+            pass
+        if trade.id in self._pending_reduce:
+            self._pending_reduce.pop(trade.id, None)
+            self._set(trade, "grid_pending_reduce", [])
+            self._set(trade, "grid_deferred_reduce", [])
+        self._clear_full_exit_fallback(trade)
+        reason = str(getattr(order, "ft_order_tag", None) or "").strip().lower()
+        if reason.startswith(("grid_reduce_full", "grid_reduce_tail_cleanup", "grid_reduce_cleanup")):
+            self._schedule_full_reduce_retry(trade, current_time, 60)
+        else:
+            self._clear_full_reduce_retry(trade)
+        if trade.id in self._pending_add:
+            self._pending_add.pop(trade.id, None)
+            self._set(trade, "grid_pending_add", None)
+
+    # ============================================================
+    # 自定义止损
+    # ============================================================
+    def custom_exit(self, pair, trade, current_time, current_rate, current_profit, **kwargs):
+        try:
+            g = self._grid_cfg()
+            rate = float(current_rate or 0.0)
+            if rate <= 0:
+                return None
+
+            # 0) 整笔/尾仓清理已切换 custom_exit：直接返回整笔退出原因
+            fallback_reason = self._get(trade, "grid_full_exit_reason", None)
+            if fallback_reason:
+                try:
+                    actual_amount = float(getattr(trade, "amount", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    actual_amount = 0.0
+                if actual_amount > 0:
+                    return str(fallback_reason)
+                self._clear_full_exit_fallback(trade)
+
+            # 1) 单交易对整体止盈检测（优先于区间止损）
+            # 单币止盈仅多因子筛选模式可用：手动模式下 BotConfig.buildPayload
+            # 会移除 smart_range_mode 字段，此处以此作为 scanner 模式判据，
+            # 手动模式统一由机器人风控止盈兜底，避免两套止盈重复触发。
+            is_scanner_mode = bool(g.get("smart_range_mode"))
+            if (
+                    is_scanner_mode
+                    and not bool(g.get("hedge_mode"))
+                    and bool(g.get("pair_tp_enabled", False))
+                    and self._get_bool(trade, "grid_n_initialized", False)
+            ):
+                positions = self._get_grid_positions(trade)
+                actual_amount = float(getattr(trade, "amount", 0) or 0)
+                if positions and actual_amount > 0:
+                    # ★ 分格口径总盈亏 = grid_realized_profit（已实现，按每格 entry 记账）
+                    #   + 分格浮盈。不能用 freqtrade trade 级 realized_profit：网格减仓价常低于
+                    #   加权均价，trade 级会把每次减仓记成亏损
+                    #   导致阈值被显著低估、止盈严重滞后。
+                    try:
+                        realized_usdt = self._get_float(trade, "grid_realized_profit", 0.0)
+                        unrealized_usdt = self._grid_unrealized_usdt(trade, rate)
+                        if not np.isfinite(unrealized_usdt):
+                            raise ValueError("unrealized not finite")
+                        total_pair_profit_usdt = realized_usdt + unrealized_usdt
+                    except Exception:
+                        # 兜底：freqtrade 加权均价口径
+                        realized_usdt = float(getattr(trade, "realized_profit", 0.0) or 0.0)
+                        try:
+                            prof = trade.calculate_profit(rate)
+                            unrealized_usdt = float(prof.profit_abs or 0.0)
+                            total_pair_profit_usdt = float(prof.total_profit or 0.0)
+                        except Exception:
+                            unrealized_usdt = 0.0
+                            total_pair_profit_usdt = realized_usdt + float(
+                                trade.calc_profit(rate) or 0.0
+                            )
+
+                    tp_mode = str(g.get("pair_tp_mode", "ratio")).lower()
+                    if tp_mode == "amount":
+                        target_usdt = self._cfg_float(g, "pair_tp_amount", 0.0)
+                        if target_usdt > 0 and total_pair_profit_usdt >= target_usdt:
+                            logger.info(
+                                f"{GRID_TAG} 🎯 触发单币金额止盈 | {pair} | "
+                                f"累计净利={total_pair_profit_usdt:.2f} USDT (已实现={realized_usdt:.2f}, "
+                                f"浮盈={unrealized_usdt:.2f}) >= 目标={target_usdt:.2f} USDT"
+                            )
+                            return "grid_pair_tp"
+                    else:
+                        target_pct = self._cfg_float(g, "pair_tp_ratio", 0.0)
+                        if target_pct > 0:
+                            # ★ 固定分配资金口径：只读静态配置，不使用受可用余额
+                            #   压缩的 _calc_grid_amount，保证多空/实盘/回测一致。
+                            allocated_capital = self._grid_pair_allocated_capital(trade)
+                            if allocated_capital <= 0:
+                                allocated_capital = float(getattr(trade, "stake_amount", 0) or 0)
+
+                            if allocated_capital > 0:
+                                total_pair_profit_pct = (total_pair_profit_usdt / allocated_capital) * 100.0
+                                if total_pair_profit_pct >= target_pct:
+                                    logger.info(
+                                        f"{GRID_TAG} 🎯 触发单币比例止盈 | {pair} | "
+                                        f"累计收益率={total_pair_profit_pct:.2f}% "
+                                        f"({total_pair_profit_usdt:.2f}/{allocated_capital:.2f} USDT) "
+                                        f">= 目标={target_pct:.2f}%"
+                                    )
+                                    return "grid_pair_tp"
+
+            # 2) 原有上下沿区间止损逻辑（优先读取动态区间，兜底配置区间）
+            lower = self._get_float(trade, "grid_dyn_lower", self._cfg_float(g, "lower_price", 0.0))
+            upper = self._get_float(trade, "grid_dyn_upper", self._cfg_float(g, "upper_price", 0.0))
+
+            # 如果开启了追踪，默认禁用上下沿止损
+            stop_below = bool(g.get("stop_below_lower", True)) and not bool(g.get("trailing_down", False))
+            stop_above = bool(g.get("stop_above_upper", False)) and not bool(g.get("trailing_up", False))
+
+            if not self._is_short:
+                if stop_below and lower > 0 and rate <= lower:
+                    return "grid_stop_lower"
+            else:
+                if stop_above and upper > 0 and rate >= upper:
+                    return "grid_stop_upper"
+            return None
+        except Exception:
+            logger.exception(f"{GRID_TAG} custom_exit 异常 | pair={pair}")
+            return None
+
+    # ============================================================
+    # 工具函数
+    # ============================================================
+
+    def _calc_bot_anchor_equity(self, price: float) -> float:
+        """动态金额锚点：初始资金(dry_run_wallet) + 本机器人累计盈亏(分格口径已实现 + 浮动)。
+
+        只统计本进程 trades（单方向进程一份 DB），不读账户总权益：
+        - trading：Trade.get_trades_proxy 读真实 DB；
+        - backtest：同名代理读回测内存 trades，同一分格口径公式，与实盘一致。
+        已实现沿用 grid_realized_profit 累计记账（开仓 trade 的分格减仓 +
+        已关闭 trade 的尾仓平仓结算），浮动沿用 _grid_unrealized_usdt，
+        与单币止盈 (5203) 同口径，不用 trade 级 realized_profit（加权均价偏差）。
+        注意：已关闭 trade 的中间减仓已累计在 grid_realized_profit，尾仓全平
+        时 (4658) 又把剩余格位盈亏累加进去，故关闭后读到的值即其全部累计实现损益。
+        """
+        try:
+            initial = float((self.config or {}).get("dry_run_wallet", 0) or 0)
+        except (TypeError, ValueError):
+            initial = 0.0
+        if not np.isfinite(initial) or initial <= 0:
+            return 0.0
+        total_pnl = 0.0
+        try:
+            trades = list(Trade.get_trades_proxy())
+        except Exception:
+            return initial
+        for t in trades or []:
+            try:
+                total_pnl += self._get_float(t, "grid_realized_profit", 0.0)
+            except Exception:
+                pass
+            if bool(getattr(t, "is_open", True)):
+                # rate 优先用本进程当前价（trade 自带），缺失时用入参 price
+                rate = float(getattr(t, "open_rate", 0) or 0) or float(price or 0)
+                try:
+                    dp_rate = self.dp.current_rate(t.pair) if self.dp else 0
+                except Exception:
+                    dp_rate = 0
+                if dp_rate and float(dp_rate) > 0:
+                    rate = float(dp_rate)
+                try:
+                    u = self._grid_unrealized_usdt(t, rate)
+                    if np.isfinite(u):
+                        total_pnl += u
+                except Exception:
+                    pass
+        anchor = initial + total_pnl
+        return anchor if np.isfinite(anchor) else initial
+
+    def _calc_grid_amount(self, trade, price: float, decay: bool = False) -> float:
+        g = self._grid_cfg()
+        amount_per_grid = self._cfg_float(g, "amount_per_grid", 0.0)
+        mode = self._amount_mode()
+
+        if amount_per_grid > 0:
+            if mode == "amount":
+                per_grid = amount_per_grid
+            else:
+                per_grid = self._collateral_total() * (amount_per_grid / 100.0)
+        elif bool(g.get("dynamic_amount_enable", False)):
+            # 动态金额（机器人锚点，非账户总权益）：
+            #   每格 = (dry_run_wallet + 本机累计盈亏) / (网格数 × 最大持仓数)
+            # 他机盈亏不影响本机；本机盈利放大、亏损缩小。例：初始 1000、20 格、单币
+            #   无盈亏 → 50；本机累计 +500 → 75；本机累计 -200 → 40。
+            # 锚点不可用（dry_run_wallet<=0）或 <=0 时回退静态 stake_amount。
+            anchor = self._calc_bot_anchor_equity(price)
+            grid_count = max(1, self._cfg_int(g, "grid_count", 20))
+            try:
+                max_open = int((self.config or {}).get("max_open_trades", 1) or 1)
+            except (TypeError, ValueError):
+                max_open = 1
+            divisor = grid_count * max(1, max_open)
+            if anchor > 0 and np.isfinite(anchor):
+                per_grid = anchor / divisor
+            else:
+                per_grid = float((self.config or {}).get("stake_amount", 0) or 0)
+        else:
+            per_grid = float((self.config or {}).get("stake_amount", 0) or 0)
+            if per_grid <= 0 or pd.isna(per_grid):
+                wallet = float((self.config or {}).get("dry_run_wallet", 0) or 0)
+                grid_count = max(1, self._cfg_int(g, "grid_count", 20))
+                per_grid = wallet / grid_count
+
+        # ★ 修改：传交易所真实杠杆上限，避免 min_margin_needed 被低估
+        pair = trade.pair if trade is not None else (
+            (self.config.get("exchange", {}).get("pair_whitelist") or [""])[0]
+        )
+        real_max_leverage = 100.0
+        try:
+            market = self.dp.market(pair) if pair else None
+            if market:
+                lev_limits = (market.get("limits") or {}).get("leverage") or {}
+                if lev_limits.get("max") is not None:
+                    real_max_leverage = float(lev_limits["max"])
+        except Exception:
+            pass
+
+        leverage = float(self.leverage(
+            pair=pair,
+            current_time=None,
+            current_rate=price,
+            proposed_leverage=1.0,
+            max_leverage=real_max_leverage,
+            entry_tag=None,
+            side=self._side_str
+        ) or 1.0)
+
+        try:
+            market = self.dp.market(pair) if pair else None
+            exchange_min_notional = (
+                float(market["limits"]["cost"]["min"] or 5.0) if market else 5.0
+            )
+        except Exception:
+            exchange_min_notional = 5.0
+        configured_min_notional = self._cfg_float(g, "min_notional_value", 0.0)
+        min_notional = max(exchange_min_notional, configured_min_notional)
+
+        min_margin_needed = min_notional / leverage
+
+        # ★ 倒金字塔衰减：在最小保证金钳制之前应用，保证不低于交易所下限
+        if decay:
+            per_grid *= self._grid_add_size_mult(trade)
+
+        if per_grid < min_margin_needed:
+            per_grid = min_margin_needed
+
+        available = self._available_stake()
+        if available > 0 and per_grid > available * 0.8:
+            per_grid = available * 0.8
+
+        if pd.isna(per_grid) or np.isinf(per_grid) or per_grid <= 0:
+            return 0.0
+        return float(per_grid)
+
+    def _get_grid_positions(self, trade) -> dict:
+        raw = self._get(trade, "grid_positions", None)
+        if not raw: return {}
+        if isinstance(raw, dict): return raw
+        try:
+            return json.loads(raw)
+        except Exception:
+            return {}
+
+    def _set_grid_positions(self, trade, positions: dict):
+        clean = {}
+        for key, value in positions.items():
+            try:
+                idx = str(int(key))
+                entry = float(value.get("entry", 0))
+                qty = float(value.get("qty", 0))
+                if entry > 0 and qty > 0 and np.isfinite(entry) and np.isfinite(qty):
+                    # ★ 核心修改：保留 entry 和 qty，并把其他自定义字段原样保留
+                    new_val = {"entry": entry, "qty": qty}
+                    for k, v in value.items():
+                        if k not in ("entry", "qty"):
+                            # 确保额外字段可以被 JSON 序列化
+                            if isinstance(v, (int, float, str, bool, type(None))):
+                                new_val[k] = v
+                            elif isinstance(v, dict):
+                                new_val[k] = v
+                    clean[idx] = new_val
+            except (AttributeError, TypeError, ValueError):
+                continue
+        self._set(trade, "grid_positions", json.dumps(clean, allow_nan=False))
+
+    def _add_grid_position(self, trade, idx: int, entry: float, qty: float):
+        positions = self._get_grid_positions(trade)
+        positions[str(int(idx))] = {"entry": float(entry), "qty": float(qty)}
+        self._set_grid_positions(trade, positions)
+
+    def _get_amount_limits(self, trade):
+        """Return (min_qty, amount_step, min_cost) for the pair's market limits."""
+        min_qty = 0.001
+        amount_step = min_qty
+        min_cost = 0.0
+        try:
+            market = self.dp.market(trade.pair)
+            if market and market.get("limits", {}).get("amount", {}).get("min"):
+                min_qty = float(market["limits"]["amount"]["min"])
+            if market and market.get("limits", {}).get("cost", {}).get("min"):
+                min_cost = float(market["limits"]["cost"]["min"])
+            precision = (market or {}).get("precision", {}).get("amount")
+            if precision is not None:
+                precision = float(precision)
+                exchange = getattr(self.dp, "_exchange", None)
+                precision_mode = getattr(exchange, "precisionMode", None)
+                if precision_mode is not None:
+                    from ccxt import DECIMAL_PLACES, SIGNIFICANT_DIGITS, TICK_SIZE
+                    if precision_mode == TICK_SIZE:
+                        amount_step = precision
+                    elif precision_mode == DECIMAL_PLACES:
+                        amount_step = 10.0 ** (-precision)
+                    elif precision_mode == SIGNIFICANT_DIGITS:
+                        position_amount = abs(float(getattr(trade, "amount", 0) or 0))
+                        if position_amount > 0:
+                            amount_step = 10.0 ** (
+                                    math.floor(math.log10(position_amount)) - precision + 1
+                            )
+                else:
+                    amount_step = 10.0 ** (-precision) if precision >= 0 else min_qty
+        except Exception:
+            pass
+        if not np.isfinite(amount_step) or amount_step <= 0:
+            amount_step = min_qty
+        if not np.isfinite(min_cost) or min_cost < 0:
+            min_cost = 0.0
+        return min_qty, amount_step, min_cost
+
+    def _build_grid_reduce_closed(self, to_close, lev, close_price):
+        total_margin = 0.0
+        total_pnl = 0.0
+        closed = []
+        for idx, entry, v in to_close:
+            qty = float(v.get("qty", 0.0))
+            margin = (entry * qty) / lev if lev > 0 else 0.0
+            pnl = (entry - close_price) * qty if self._is_short else (close_price - entry) * qty
+            if pd.isna(margin) or np.isinf(margin):
+                margin = 0.0
+            if pd.isna(pnl) or np.isinf(pnl):
+                pnl = 0.0
+            total_margin += margin
+            total_pnl += pnl
+            closed.append((idx, entry, qty, margin, pnl))
+        return total_margin, total_pnl, closed
+
+    def _eval_grid_reduce_executability(self, trade, close_stake, closed, lev, close_price, min_exit_stake):
+        # Freqtrade converts the returned stake amount back to a position
+        # quantity before applying exchange precision. Check that result,
+        # not only the quantity stored in each grid slot.
+        requested_qty = sum(item[2] for item in closed)
+        min_qty, amount_step, min_cost = self._get_amount_limits(trade)
+        try:
+            actual_amount = float(getattr(trade, "amount", 0) or 0)
+            trade_stake = float(getattr(trade, "stake_amount", 0) or 0)
+        except (TypeError, ValueError):
+            actual_amount = 0.0
+            trade_stake = 0.0
+
+        # This is the same conversion used by Freqtrade when it handles
+        # a negative adjustment. A tiny grid leg can otherwise become 0
+        # after precision conversion and never create an exit order.
+        converted_qty = (
+            close_stake * actual_amount / trade_stake
+            if trade_stake > 0 else 0.0
+        )
+        exchange = getattr(self.dp, "_exchange", None)
+        if exchange is not None and hasattr(exchange, "amount_to_contract_precision"):
+            executable_qty = float(
+                exchange.amount_to_contract_precision(trade.pair, converted_qty)
+            )
+        else:
+            executable_qty = (
+                    np.floor((converted_qty + amount_step * 1e-9) / amount_step)
+                    * amount_step
+            )
+        try:
+            min_exit_stake = float(min_exit_stake or 0.0)
+        except (TypeError, ValueError):
+            min_exit_stake = 0.0
+        remaining_stake = max(trade_stake - close_stake, 0.0)
+        would_leave_unexitable_remainder = (
+                remaining_stake > 0
+                and min_exit_stake > 0
+                and remaining_stake < min_exit_stake
+        )
+        remaining_qty = max(actual_amount - executable_qty, 0.0)
+        remaining_stake_after_precision = (
+            remaining_qty * close_price / lev if lev > 0 else 0.0
+        )
+        would_leave_precision_remainder = (
+                remaining_qty > 0
+                and (
+                        remaining_qty < min_qty
+                        or (
+                                min_exit_stake > 0
+                                and remaining_stake_after_precision < min_exit_stake
+                        )
+                )
+        )
+        order_cost = executable_qty * close_price
+        below_min_cost = min_cost > 0 and order_cost + 1e-12 < min_cost
+        ok = not (
+                requested_qty < min_qty
+                or executable_qty < min_qty
+                or executable_qty > actual_amount + amount_step
+                or below_min_cost
+                or would_leave_unexitable_remainder
+                or would_leave_precision_remainder
+        )
+        return {
+            "ok": ok,
+            "requested_qty": requested_qty,
+            "min_qty": min_qty,
+            "min_cost": min_cost,
+            "order_cost": order_cost,
+            "below_min_cost": below_min_cost,
+            "amount_step": amount_step,
+            "converted_qty": converted_qty,
+            "executable_qty": executable_qty,
+            "actual_amount": actual_amount,
+            "trade_stake": trade_stake,
+            "remaining_stake": remaining_stake,
+            "remaining_qty": remaining_qty,
+            "remaining_stake_after_precision": remaining_stake_after_precision,
+            "would_leave_unexitable_remainder": would_leave_unexitable_remainder,
+            "would_leave_precision_remainder": would_leave_precision_remainder,
+        }
+
+    def _merge_smallest_reduce_slot(self, trade, positions, to_close):
+        """Merge the smallest-margin slot in the reduce batch into its nearest
+        non-batch neighbor. Ledger-only: the neighbor is NOT sold early."""
+        try:
+            to_close_idxs = {int(item[0]) for item in to_close}
+
+            def _slot_margin(item):
+                _, entry, v = item
+                try:
+                    q = float(v.get("qty", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    q = 0.0
+                return abs(float(entry)) * max(q, 0.0)
+
+            idx, _, _ = min(to_close, key=_slot_margin)
+            idx = int(idx)
+            src_key = str(idx)
+            src = positions.get(src_key)
+            if not isinstance(src, dict):
+                return None
+            try:
+                src_entry = float(src.get("entry", 0.0) or 0.0)
+                src_qty = float(src.get("qty", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                return None
+            if src_entry <= 0 or src_qty <= 0:
+                return None
+
+            best_key = None
+            best_diff = None
+            for k, v in positions.items():
+                try:
+                    n_idx = int(k)
+                except (TypeError, ValueError):
+                    continue
+                if n_idx == idx or n_idx in to_close_idxs:
+                    continue
+                if not isinstance(v, dict):
+                    continue
+                try:
+                    n_entry = float(v.get("entry", 0.0) or 0.0)
+                    n_qty = float(v.get("qty", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if n_entry <= 0 or n_qty <= 0:
+                    continue
+                diff = abs(n_entry - src_entry)
+                if best_diff is None or diff < best_diff:
+                    best_diff = diff
+                    best_key = k
+            if best_key is None:
+                return None
+
+            dst = positions[best_key]
+            d_entry = float(dst.get("entry", 0.0) or 0.0)
+            d_qty = float(dst.get("qty", 0.0) or 0.0)
+            total_qty = src_qty + d_qty
+            if total_qty <= 0 or not np.isfinite(total_qty):
+                return None
+            new_entry = (src_entry * src_qty + d_entry * d_qty) / total_qty
+            if new_entry <= 0 or not np.isfinite(new_entry):
+                return None
+            new_dst = dict(dst)
+            new_dst["entry"] = float(new_entry)
+            new_dst["qty"] = float(total_qty)
+            positions[best_key] = new_dst
+            positions.pop(src_key, None)
+            self._set_grid_positions(trade, positions)
+            logger.info(
+                f"{GRID_TAG} 碎片格并入相邻格 | {trade.pair} | "
+                f"并入建仓={src_entry:.4f} 数量={src_qty:.6f} -> "
+                f"邻格={best_key} 新建仓={new_entry:.4f} 新数量={total_qty:.6f}"
+            )
+            return idx
+        except Exception as e:
+            logger.warning(f"{GRID_TAG} 碎片格并入失败 | {trade.pair} | {e}")
+            return None
+
+    def _log_reduce(self, trade, price, closed, total_margin, total_pnl):
+        try:
+            if len(closed) == 1:
+                idx, entry, qty, margin, pnl = closed[0]
+                if entry > 0:
+                    pnl_pct = (
+                        (entry - price) / entry * 100
+                        if self._is_short else (price - entry) / entry * 100
+                    )
+                else:
+                    pnl_pct = 0.0
+                g = self._grid_cfg()
+                dyn_lower = self._get_float(trade, "grid_dyn_lower", self._cfg_float(g, "lower_price", 0.0))
+                dyn_upper = self._get_float(trade, "grid_dyn_upper", self._cfg_float(g, "upper_price", 0.0))
+                step = (
+                    self._grid_step_at_price(dyn_lower, dyn_upper, entry)
+                    if dyn_lower > 0 and dyn_upper > dyn_lower
+                    else self._trade_grid_step(trade)
+                )
+                tp_price = self._grid_next_reduce_price(trade, entry, step)
+                if tp_price <= 0:
+                    tp_price = self._grid_tp_price(entry, trade)
+                logger.info(
+                    f"[STRATEGY] [REDUCE] {GRID_TAG} {GREEN}▼ 减仓{RESET} | {trade.pair} | {entry:.4f} → {price:.4f}(本格止盈={tp_price:.4f}) | pnl={pnl_pct:+.2f}% | pnl={pnl:+.2f} USDT | 数量={qty:.6f} | 释放={margin:.2f}"
+                )
+            else:
+                logger.info(f"{GRID_TAG} {GREEN}▼ 减仓多格{RESET} | 释放={total_margin:.2f} | pnl={total_pnl:+.2f}")
+        except Exception:
+            pass
+
+    def _log_state_detail(self, trade, price: float):
+        try:
+            positions = self._get_grid_positions(trade)
+            if getattr(trade, "amount", 0) == 0 and positions:
+                positions = {}
+                self._set_grid_positions(trade, positions)
+            al = self._grid_anchor_levels(trade)
+            anchor_desc = ""
+            if al:
+                anchor, _, na, nr = al
+                anchor_desc = f" | 锚点={anchor:.4f} 下次加仓={na:.4f} 下次减仓={nr:.4f}"
+            if positions:
+                parts = []
+                for k in sorted(positions.keys(), key=lambda x: int(x)):
+                    v = positions[k]
+                    entry = float(v.get("entry", 0.0))
+                    parts.append(f"建仓={entry:.4f}")
+                logger.info(f"{GRID_TAG}    └ 持仓: {' '.join(parts)} | 共{len(positions)}单{anchor_desc}")
+            else:
+                logger.info(f"{GRID_TAG}    └ 持仓: 无 | 共0单{anchor_desc}")
+        except Exception:
+            pass
+
+    def _grid_kv_key(self, suffix: str) -> str:
+        return f"grid_{suffix}_{self._bot_id}_{self._side_str}"
+
+    def _set_bot_grid_pending_level(self, pair, idx: int):
+        try:
+            from core.config_manager import ConfigManager
+            ConfigManager.set_bot_kv(self._grid_kv_key("pending_level"), int(idx))
+        except Exception:
+            pass
+
+    def _get_bot_grid_pending_level(self, pair):
+        try:
+            from core.config_manager import ConfigManager
+            raw = ConfigManager.get_bot_kv(self._grid_kv_key("pending_level"))
+            if raw is None or raw == "": return None
+            return int(raw)
+        except Exception:
+            return None
+
+    def _clear_bot_grid_pending_level(self, pair):
+        try:
+            from core.config_manager import ConfigManager
+            ConfigManager.set_bot_kv(self._grid_kv_key("pending_level"), None)
+        except Exception:
+            pass
+
+
+class GridBotLong(GridBotBase):
+    can_short = False
+
+
+class GridBotShort(GridBotBase):
+    can_short = True

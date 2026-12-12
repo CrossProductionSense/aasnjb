@@ -1,0 +1,13 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+# ============================================================
+# freqtrade 本体启动/运行依赖（仅供说明，勿直接 pip install）
+#
+# freqtrade 本体依赖由上游 2026.5.1 的 setup/pyproject 解析：
+#   python -m pip install -e .\freqtrade-src
+# 即安装打过 patches\freqtrade-core.patch 的本地修改版，
+# 而不是 PyPI 官方版，也不要再装本文件。
+#
+# FreqHedge 后端自身的依赖已独立拆出，见 backend\requirements.txt
+# 与后端锁定文件 backend\constraints.txt。
+# 安装步骤详见 README「快速开始」。
+# ============================================================

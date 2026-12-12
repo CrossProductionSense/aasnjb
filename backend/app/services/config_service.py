@@ -1,0 +1,493 @@
+# backend/app/services/config_service.py
+import json
+import os
+from pathlib import Path
+from typing import Optional
+
+from config.settings import (
+    FREQTRADE_DIR,
+    AUTH_USER,
+    AUTH_PASSWORD,
+    RPC_JWT_SECRET,
+    RPC_WS_TOKEN,
+    CONFIG_TEMPLATE,
+)
+from app.core.defaults import BOT_DEFAULTS, normalize_grid_trend_filter
+from app.core.crypto import decrypt_account
+from app.core.strategy_registry import get_strategy, strategy_class
+
+FREQTRADE_ROOT = Path(FREQTRADE_DIR)
+USER_DATA = FREQTRADE_ROOT / "user_data"
+BOTS_DIR = USER_DATA / "bots"
+# 模板唯一事实来源在 strategies/config_template.json（见 settings.CONFIG_TEMPLATE）
+BASE_TEMPLATE = Path(CONFIG_TEMPLATE)
+BASE_LONG = BASE_TEMPLATE
+BASE_SHORT = BASE_TEMPLATE
+
+
+class ConfigService:
+
+    # ================== 多实例配置生成 ==================
+    @staticmethod
+    def _restrict_file_permissions(path: Path):
+        """实例 config 含明文 exchange secret：尽力设为仅当前用户可读写（Windows 上为 best-effort）。"""
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
+
+    @staticmethod
+    def generate_configs(bot_id: int, payload: dict):
+        # 生成实例配置前先把根目录 strategies/ 同步进 freqtrade，保证策略文件为最新
+        try:
+            from app.core.strategy_sync import sync_strategies
+            sync_strategies()
+        except Exception as e:
+            print(f"[config] 策略同步失败（非致命）: {e}")
+        bot_dir = BOTS_DIR / str(bot_id)
+        bot_dir.mkdir(parents=True, exist_ok=True)
+        (bot_dir / "logs").mkdir(exist_ok=True)
+
+        base = payload["base"]
+        enable_long = bool(base.get("enableLong", True))
+        enable_short = bool(base.get("enableShort", False))
+        strategy_type = base.get("strategyType") or "dca"
+
+        # ★ 从注册表拿元信息
+        meta = get_strategy(strategy_type)
+
+        long_path = bot_dir / f"config_bot{bot_id}_long.json"
+        short_path = bot_dir / f"config_bot{bot_id}_short.json"
+
+        # ---------- 1. 写需要的 ----------
+        if enable_long:
+            sp = (
+                payload.get(meta["config_key"])
+                or (payload.get(meta["extra_config_key"]) if meta.get("extra_config_key") else None)
+                or {}
+            )
+            cfg = ConfigService._build_config(
+                bot_id=bot_id,
+                side="long",
+                base=base,
+                strategy_params=sp,
+                strategy_type=strategy_type,
+                template=BASE_TEMPLATE,
+            )
+            long_path.write_text(
+                json.dumps(cfg, indent=4, ensure_ascii=True),
+                encoding="utf-8",
+            )
+            ConfigService._restrict_file_permissions(long_path)
+
+        if enable_short:
+            sp = (
+                (payload.get(meta["extra_config_key"]) if meta.get("extra_config_key") else None)
+                or payload.get(meta["config_key"])
+                or {}
+            )
+            cfg = ConfigService._build_config(
+                bot_id=bot_id,
+                side="short",
+                base=base,
+                strategy_params=sp,
+                strategy_type=strategy_type,
+                template=BASE_TEMPLATE,
+            )
+            short_path.write_text(
+                json.dumps(cfg, indent=4, ensure_ascii=True),
+                encoding="utf-8",
+            )
+            ConfigService._restrict_file_permissions(short_path)
+
+        # ---------- 2. 删多余的 ----------
+        if not enable_long and long_path.exists():
+            try:
+                long_path.unlink()
+                print(f"[config] 删除多余文件: {long_path.name}")
+            except Exception as e:
+                print(f"[config] 删除失败 {long_path}: {e}")
+
+        if not enable_short and short_path.exists():
+            try:
+                short_path.unlink()
+                print(f"[config] 删除多余文件: {short_path.name}")
+            except Exception as e:
+                print(f"[config] 删除失败 {short_path}: {e}")
+
+        print(f"[config] 最终生成结果: enable_long={enable_long}, enable_short={enable_short}")
+        print(f"[config] long文件: {long_path.exists()}, short文件: {short_path.exists()}")
+
+    @staticmethod
+    def resolve_config_path(bot_id: int, side: str) -> Optional[Path]:
+        p = BOTS_DIR / str(bot_id) / f"config_bot{bot_id}_{side}.json"
+        return p if p.exists() else None
+
+    @staticmethod
+    def _build_config(bot_id, side, base, strategy_params, strategy_type, template,
+                      port=None, db_file=None):
+        cfg = ConfigService.read_json(template)
+        if port is None:
+            port = ConfigService._get_port(bot_id, side)
+        if db_file is None:
+            db_file = (
+                Path(FREQTRADE_DIR)
+                / f"user_data/bots/{bot_id}/tradesv3_bot{bot_id}_{side}.sqlite"
+            )
+        db_file = Path(db_file).as_posix()
+
+        cfg["db_url"] = f"sqlite:///{db_file}"
+        cfg["api_server"]["listen_port"] = port
+        cfg["api_server"]["CORS_origins"] = ["*"]
+        # RPC 账号/密钥与后端 FreqtradeClient 保持一致（来自环境变量，见 settings.py）
+        # 注意：模板内的占位符（REPLACE_WITH_*）长度不足 32 会被 freqtrade schema
+        # 以 minLength 拒绝并使进程无法启动，这里必须无条件覆盖为真实值。
+        cfg["api_server"]["username"] = AUTH_USER
+        cfg["api_server"]["password"] = AUTH_PASSWORD
+        cfg["api_server"]["jwt_secret_key"] = RPC_JWT_SECRET
+        cfg["api_server"]["ws_token"] = RPC_WS_TOKEN
+
+        cfg["bot_id"] = bot_id
+        cfg["side"] = side
+
+        if strategy_type == "grid":
+            # 网格策略：追求极速成交，必须市价单
+            cfg["order_types"] = {
+                "entry": "market",
+                "exit": "market",
+                "stoploss": "market",
+                "position_adjustment": "market",
+                "stoploss_on_exchange": False
+            }
+            # 市价单不需要超时撤单机制
+            cfg.pop("unfilledtimeout", None)
+        else:
+            # DCA / 趋势等其它策略：默认限价单，降低滑点
+            cfg["order_types"] = {
+                "entry": "limit",
+                "exit": "limit",
+                "stoploss": "limit",
+                "position_adjustment": "limit",
+                "stoploss_on_exchange": False
+            }
+            cfg["unfilledtimeout"] = {
+                "entry": 10,
+                "exit": 10,
+                "exit_timeout_count": 0,
+                "unit": "minutes"
+            }
+
+        strategy_cls = strategy_class(strategy_type, side)
+        if strategy_cls is None:
+            raise ValueError(f"未知策略类型: {strategy_type}/{side}")
+        cfg["strategy"] = strategy_cls
+
+        cfg["dry_run"] = bool(base.get("dryRun", BOT_DEFAULTS["dryRun"]))
+        cfg["dry_run_wallet"] = base["capital"]
+
+        # ★★★ stake_amount 计算（策略相关）★★★
+        capital = float(base.get("capital", BOT_DEFAULTS["capital"]) or BOT_DEFAULTS["capital"])
+        if strategy_type == "grid":
+            grid_cfg = (strategy_params or {}).get("grid") or {}
+            grid_count = int(grid_cfg.get("grid_count", 20) or 20)
+            max_open = int(base.get("maxOpenTrades", 1) or 1)  # ★ 新增读取并发数
+
+            # 多因子模式下，按交易对总数或并发数均摊
+            is_scanner = bool(grid_cfg.get("smart_range_mode")) or len(base.get("pair") or []) > 1
+            actual_capital = capital / max_open if is_scanner else capital
+
+            amount_per_grid = float(grid_cfg.get("amount_per_grid", 0) or 0)
+            if amount_per_grid > 0:
+                stake_amount = amount_per_grid
+            else:
+                stake_amount = actual_capital / max(1, grid_count)
+
+            cfg["stake_amount"] = round(stake_amount, 8)
+            print(f"[config] grid stake_amount = {cfg['stake_amount']} "
+                  f"(capital={capital}, grid_count={grid_count})")
+        else:
+            cfg["stake_amount"] = base.get("stakeAmount", BOT_DEFAULTS["stakeAmount"])
+
+        trading_mode = str(base.get("tradingMode", BOT_DEFAULTS["tradingMode"])).lower()
+        if trading_mode in ("future", "contract", "swap"):
+            trading_mode = "futures"
+        elif trading_mode != "futures":
+            trading_mode = "spot"
+        margin_mode = base.get("marginMode", BOT_DEFAULTS["marginMode"])
+
+        cfg["trading_mode"] = trading_mode
+
+        if trading_mode == "futures":
+            cfg["margin_mode"] = margin_mode
+            leverage = float(base.get("leverage", BOT_DEFAULTS["leverage"]) or BOT_DEFAULTS["leverage"])
+            cfg["leverage"] = min(100.0, max(1.0, leverage))
+            # Hedge mode is mandatory: the Binance futures account runs
+            # dual-side position mode, where every order must carry
+            # positionSide. Forcing it unconditionally prevents stale UI
+            # payloads (hedgeMode=false) or whitelist hot-reloads from
+            # regenerating configs that crash freqtrade at startup.
+            cfg["hedge_mode"] = True
+            if base.get("hedgeMode") is False:
+                print("[config] hedgeMode=false ignored: account uses dual-side position mode, forcing hedge_mode=true")
+        else:
+            cfg.pop("margin_mode", None)
+            cfg["leverage"] = 1
+            cfg.pop("hedge_mode", None)
+        max_open_trades = int(base.get("maxOpenTrades", BOT_DEFAULTS["maxOpenTrades"]))
+        if strategy_type == "grid":
+            # 趋势过滤完全耦合：生成配置时归一化，保证经 API/回测/重启生成的
+            # freqtrade 配置中动量层与 EMA 结构层子开关始终与总开关同值。
+            grid_params = (strategy_params or {}).get("grid") if isinstance(strategy_params, dict) else None
+            if isinstance(grid_params, dict):
+                normalize_grid_trend_filter(grid_params)
+            # 弹性仓位仅对多因子（扫描）模式开放；手动/对冲模式强制关闭（前端也会隐藏）
+            pair_sel = str(base.get("pairSelectionMode", "") or "").lower()
+            grid_params = (strategy_params or {}).get("grid") if isinstance(strategy_params, dict) else None
+            elastic = grid_params.get("elastic_slots") if isinstance(grid_params, dict) else None
+            if isinstance(elastic, dict) and elastic.get("enable") and pair_sel != "scanner":
+                print(f"[config] 弹性仓位仅支持多因子(scanner)模式，pairSelectionMode={pair_sel}，已强制关闭")
+                elastic = dict(elastic)
+                elastic["enable"] = False
+                grid_params["elastic_slots"] = elastic
+            if isinstance(elastic, dict) and bool(elastic.get("enable")):
+                try:
+                    expand = max(0, int(float(elastic.get("max_expand", 2) or 0)))
+                except (TypeError, ValueError):
+                    expand = 0
+                base_max = max(1, max_open_trades)
+                elastic["base_max_open"] = base_max
+                grid_params["elastic_slots"] = elastic
+                max_open_trades = base_max + expand
+                print(
+                    f"[config] 弹性仓位启用：max_open_trades={max_open_trades} "
+                    f"(基数={base_max} + 扩张上限={expand})"
+                )
+        cfg["max_open_trades"] = max_open_trades
+        cfg["tradable_balance_ratio"] = 0.99
+        cfg["reduce_df_footprint"] = True
+        cfg["bot_name"] = f"{base['name']}-{side}"
+
+        meta = get_strategy(strategy_type)
+        # 优先使用策略参数里用户配置的 K 线周期（如 gridConfig.timeframe），
+        # 其次才用注册表元信息；freqtrade StrategyResolver 最终会以
+        # strategy.timeframe（property/类属性）回写 config["timeframe"]。
+        cfg_tf = (strategy_params or {}).get("timeframe")
+        if cfg_tf:
+            cfg["timeframe"] = cfg_tf
+        elif meta.get("timeframe"):
+            cfg["timeframe"] = meta["timeframe"]
+
+        cfg.setdefault("exchange", {})
+        # 多因子选择结果在前端可能带有方向等展示字段，配置文件只需要交易对名称。
+        pairs = [
+            item.get("name") if isinstance(item, dict) else item
+            for item in (base.get("pair") or [])
+        ]
+        pairs = [
+            pair for pair in pairs if isinstance(pair, str) and pair
+        ]
+        if not pairs and base.get("pairSelectionMode") == "scanner":
+            # Freqtrade's StaticPairList requires at least one configured symbol.
+            # The strategy-side empty whitelist state blocks this bootstrap pair
+            # until the dynamic scanner publishes real candidates.
+            trading_mode = str(base.get("tradingMode", "futures")).lower()
+            pairs = ["BTC/USDT" if trading_mode == "spot" else "BTC/USDT:USDT"]
+        cfg["exchange"]["pair_whitelist"] = pairs
+
+        # exchangeAccount 可能来自 DB 读取（已解密）或前端直传（明文/脱敏值）。
+        # 若为脱敏占位 "***"，说明前端未回填密钥，改用库中记录解密后注入全新配置。
+        acct = decrypt_account(base.get("exchangeAccount") or {})
+        if (acct.get("apiSecret") in (None, "", "***")) and bot_id:
+            try:
+                from app.services.bot_manager import BotManager as _BM
+                stored = (_BM.get(bot_id) or {}).get("exchangeAccountJson") or {}
+                if stored.get("apiSecret") and stored.get("apiSecret") != "***":
+                    acct = decrypt_account(stored)
+            except Exception as e:
+                print(f"[config] 读取库中交易所账户失败 bot={bot_id}: {e}")
+        if acct.get("exchange"):
+            cfg["exchange"]["name"] = acct["exchange"]
+            cfg["exchange"]["key"] = acct.get("apiKey", "") or ""
+            cfg["exchange"]["secret"] = acct.get("apiSecret", "") or ""
+            if acct.get("passphrase"):
+                cfg["exchange"]["password"] = acct["passphrase"]
+            cfg["exchange"].setdefault("ccxt_config", {})
+            cfg["exchange"].setdefault("ccxt_async_config", {})
+
+        if not cfg["exchange"].get("name"):
+            cfg["exchange"]["name"] = "binance"
+            cfg["exchange"].setdefault("key", "")
+            cfg["exchange"].setdefault("secret", "")
+            cfg["exchange"].setdefault("ccxt_config", {"enableRateLimit": True})
+            cfg["exchange"].setdefault("ccxt_async_config", {"enableRateLimit": True, "rateLimit": 200})
+            print("[config] exchange.name 为空，回退到 binance")
+
+        if meta["inject_mode"] == "single":
+            cfg["custom_params"] = {
+                "bot_id": bot_id,
+                "strategyType": strategy_type,
+                "config": strategy_params,
+            }
+        else:
+            cfg["custom_params"] = {
+                "bot_id": bot_id,
+                "strategyType": strategy_type,
+                side: strategy_params,
+            }
+
+        print(f"[config] custom_params = {json.dumps(cfg['custom_params'], ensure_ascii=False)[:500]}")
+
+        return cfg
+
+    # ────────────── 路径 helper（保持原样）──────────────
+    @staticmethod
+    def config_path(bot_id: int, side: str) -> Path:
+        return BOTS_DIR / str(bot_id) / f"config_bot{bot_id}_{side}.json"
+
+    @staticmethod
+    def log_path(bot_id: int, side: str | None = None) -> Path:
+        """
+        bot 策略日志路径。
+
+        规则：
+          - 只跑一个 side 时 → bots/{bot_id}/logs/strategy.log
+          - 同时跑两个 side → bots/{bot_id}/logs/strategy_long.log / strategy_short.log
+                              （避免两个进程写同一文件导致锁冲突）
+        """
+        log_dir = BOTS_DIR / str(bot_id) / "logs"
+
+        # 读该 bot 的 enableLong / enableShort，决定文件名
+        try:
+            from app.services.bot_manager import BotManager
+            bot = BotManager.get(bot_id) or {}
+            enable_long = bool(bot.get("enableLong"))
+            enable_short = bool(bot.get("enableShort"))
+        except Exception:
+            enable_long, enable_short = True, False
+
+        # 双方向 → 带 side 后缀；单方向 → 统一 strategy.log
+        if enable_long and enable_short and side:
+            return log_dir / f"strategy_{side}.log"
+        return log_dir / "strategy.log"
+
+    @staticmethod
+    def db_path(bot_id: int, side: str) -> Path:
+        return BOTS_DIR / str(bot_id) / f"tradesv3_bot{bot_id}_{side}.sqlite"
+
+    @staticmethod
+    def _get_port(bot_id, side):
+        from app.services.bot_manager import BotManager
+        bot = BotManager.get(bot_id)
+        if not bot or not bot.get("port"):
+            raise ValueError(f"bot {bot_id} 没有分配端口，请检查 DB 完整性")
+        base = int(bot["port"])
+        return base if side == "long" else base + 1
+
+    @staticmethod
+    def remove_bot_dir(bot_id: int, retries: int = 5, retry_delay: float = 0.5):
+        import shutil
+        import time
+        bot_dir = BOTS_DIR / str(bot_id)
+        if not bot_dir.exists():
+            return
+
+        for attempt in range(1, retries + 1):
+            try:
+                shutil.rmtree(bot_dir)
+                print(f"[config] 已删除 bot 目录: {bot_dir}")
+                return
+            except PermissionError as e:
+                print(f"[config] 删除失败（{attempt}/{retries}）: {e}")
+                time.sleep(retry_delay * attempt)
+
+        print(f"[config] 重试失败，降级忽略错误删除: {bot_dir}")
+        shutil.rmtree(bot_dir, ignore_errors=True)
+        if bot_dir.exists():
+            print(f"[config] 警告：目录残留，请手动清理 {bot_dir}")
+
+    @staticmethod
+    def read_json(path):
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    @staticmethod
+    def write_json(path, data):
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=4, ensure_ascii=True)
+
+    @staticmethod
+    def update_whitelist(bot_id: int, side: str, new_pairs: list):
+        """
+        动态更新白名单并热更新配置
+        用于动态白名单模式：平仓后自动替换为新的交易对
+        """
+        from app.services.bot_manager import BotManager
+        from app.services.freqtrade_client import FreqtradeClient
+        from app.services.process_service import ProcessService
+
+        # 1. 获取 bot 信息
+        bot = BotManager.get(bot_id)
+        if not bot:
+            raise ValueError(f"Bot {bot_id} not found")
+
+        # 2. 更新数据库中的 pair 列表
+        from app.services.bot_manager import _conn
+        with _conn() as c:
+            c.execute(
+                "UPDATE bots SET pair=?, updatedAt=datetime('now') WHERE id=?",
+                (json.dumps(new_pairs), bot_id)
+            )
+            c.commit()
+
+        # 3. 重新生成配置文件
+        bot_data = {
+            "base": {
+                "name": bot["name"],
+                "pair": new_pairs,
+                "capital": bot["capital"],
+                "stakeAmount": bot.get("stakeAmount", BOT_DEFAULTS["stakeAmount"]),
+                "leverage": bot["leverage"],
+                "maxOpenTrades": bot["maxOpenTrades"],
+                "dryRun": bot["dryRun"],
+                "enableLong": bot["enableLong"],
+                "enableShort": bot["enableShort"],
+                "tradingMode": bot["tradingMode"],
+                "marginMode": bot["marginMode"],
+                "strategyType": bot["strategyType"],
+            },
+            "risk": {
+                "tp_enabled": bot.get("tp_enabled", False),
+                "tp_mode": bot.get("tp_mode", "amount"),
+                "tp_amount": bot.get("tp_amount", 0),
+                "tp_ratio": bot.get("tp_ratio", 0),
+                "sl_enabled": bot.get("sl_enabled", False),
+                "sl_mode": bot.get("sl_mode", "amount"),
+                "sl_amount": bot.get("sl_amount", 0),
+                "sl_ratio": bot.get("sl_ratio", 0),
+                "trail_enabled": bot.get("trail_enabled", False),
+                "trail_mode": bot.get("trail_mode", "ratio"),
+                "trail_activate_amount": bot.get("trail_activate_amount", 0),
+                "trail_activate_ratio": bot.get("trail_activate_ratio", 0),
+                "trail_drawdown_amount": bot.get("trail_drawdown_amount", 0),
+                "trail_drawdown_ratio": bot.get("trail_drawdown_ratio", 0),
+                "auto_stop_on_tp": bot.get("auto_stop_on_tp", True),
+                "auto_stop_on_sl": bot.get("auto_stop_on_sl", True),
+                "auto_stop_on_trail": bot.get("auto_stop_on_trail", True),
+            },
+            "longConfig": bot.get("longConfig"),
+            "shortConfig": bot.get("shortConfig"),
+            "gridConfig": bot.get("gridConfig"),
+        }
+
+        ConfigService.generate_configs(bot_id, bot_data)
+
+        # 4. 热更新 freqtrade 配置
+        try:
+            freqtrade_url = ProcessService.get_freqtrade_url(bot_id, side)
+            if freqtrade_url:
+                FreqtradeClient.reload_config(freqtrade_url)
+                print(f"[config] 热更新白名单成功: bot_id={bot_id}, side={side}, pairs={new_pairs}")
+        except Exception as e:
+            # 数据库和 json 配置文件已经落盘，热重载失败交给上层 restart 兜底，不能 return False
+            print(f"[config] 热更新白名单失败（将由重启生效）: {e}")
+        return True

@@ -1,0 +1,768 @@
+diff --git a/freqtrade/config_schema/config_schema.py b/freqtrade/config_schema/config_schema.py
+index f00b4c1..728a217 100644
+--- a/freqtrade/config_schema/config_schema.py
++++ b/freqtrade/config_schema/config_schema.py
+@@ -194,6 +194,11 @@ CONF_SCHEMA = {
+             "type": "string",
+             "enum": MARGIN_MODES,
+         },
++        "hedge_mode": {
++            "description": "Enable native futures hedge mode (dual-sided positions).",
++            "type": "boolean",
++            "default": False,
++        },
+         "reduce_df_footprint": {
+             "description": "Reduce DataFrame footprint by casting columns to float32/int32.",
+             "type": "boolean",
+diff --git a/freqtrade/configuration/config_validation.py b/freqtrade/configuration/config_validation.py
+index 1c22c2b..3b1a9c7 100644
+--- a/freqtrade/configuration/config_validation.py
++++ b/freqtrade/configuration/config_validation.py
+@@ -211,6 +211,11 @@ def _validate_ask_orderbook(conf: dict[str, Any]) -> None:
+ 
+ 
+ def validate_migrated_strategy_settings(conf: dict[str, Any]) -> None:
++    if (
++        conf.get("hedge_mode", False)
++        and conf.get("trading_mode", TradingMode.SPOT) != TradingMode.FUTURES
++    ):
++        raise ConfigurationError("'hedge_mode' is only supported with futures trading.")
+     _validate_time_in_force(conf)
+     _validate_order_types(conf)
+     _validate_unfilledtimeout(conf)
+diff --git a/freqtrade/configuration/load_config.py b/freqtrade/configuration/load_config.py
+index d3bc910..98beb49 100644
+--- a/freqtrade/configuration/load_config.py
++++ b/freqtrade/configuration/load_config.py
+@@ -44,7 +44,7 @@ def log_config_error_range(path: str, errmsg: str) -> str:
+ 
+ def load_file(path: Path) -> dict[str, Any]:
+     try:
+-        with path.open("r") as file:
++        with path.open("r", encoding="utf-8") as file:
+             config = rapidjson.load(file, parse_mode=CONFIG_PARSE_MODE)
+     except FileNotFoundError:
+         raise OperationalException(f'File "{path}" not found!') from None
+@@ -59,7 +59,7 @@ def load_config_file(path: str) -> dict[str, Any]:
+     """
+     try:
+         # Read config from stdin if requested in the options
+-        with Path(path).open() if path != "-" else sys.stdin as file:
++        with Path(path).open(encoding="utf-8") if path != "-" else sys.stdin as file:
+             config = rapidjson.load(file, parse_mode=CONFIG_PARSE_MODE)
+     except FileNotFoundError:
+         raise OperationalException(
+diff --git a/freqtrade/exchange/binance.py b/freqtrade/exchange/binance.py
+index a7b9921..c31c8a0 100644
+--- a/freqtrade/exchange/binance.py
++++ b/freqtrade/exchange/binance.py
+@@ -128,11 +128,29 @@ class Binance(Exchange):
+                 assets_margin = self._api.fapiPrivateGetMultiAssetsMargin()
+                 self._log_exchange_response("multi_asset_margin", assets_margin)
+                 msg = ""
+-                if position_side.get("dualSidePosition") is True:
+-                    msg += (
+-                        "\nHedge Mode is not supported by freqtrade. "
+-                        "Please change 'Position Mode' on your binance futures account."
+-                    )
++                dual_side = position_side.get("dualSidePosition")
++                hedge_mode = bool(self._config.get("hedge_mode", False))
++                if dual_side is not None and bool(dual_side) != hedge_mode:
++                    # Account position mode doesn't match config - try to switch it
++                    # automatically. Binance rejects the change while positions or
++                    # open orders exist, in which case we fail fast with a clear error.
++                    try:
++                        res = self._api.set_position_mode(hedged=hedge_mode)
++                        self._log_exchange_response("set_position_mode", res)
++                        logger.warning(
++                            f"Binance position mode switched to "
++                            f"{'hedge (dual-side)' if hedge_mode else 'one-way'} "
++                            f"to match hedge_mode={hedge_mode}."
++                        )
++                    except ccxt.BaseError as e:
++                        raise OperationalException(
++                            f"Binance position mode is "
++                            f"{'hedge (dual-side)' if dual_side else 'one-way'}, "
++                            f"but config hedge_mode={hedge_mode}. "
++                            f"Automatic switch failed: {e}. "
++                            "Close all positions/open orders or change 'Position Mode' "
++                            "in your Binance futures settings."
++                        ) from e
+                 if (
+                     assets_margin.get("multiAssetsMargin") is True
+                     and self.margin_mode != MarginMode.CROSS
+diff --git a/freqtrade/exchange/exchange.py b/freqtrade/exchange/exchange.py
+index 9531014..a6fcd51 100644
+--- a/freqtrade/exchange/exchange.py
++++ b/freqtrade/exchange/exchange.py
+@@ -1444,14 +1444,22 @@ class Exchange:
+         time_in_force: str = "GTC",
+         reduceOnly: bool = False,
+         initial_order: bool = True,
++        position_side: str | None = None,
+     ) -> CcxtOrder:
+         if self._config["dry_run"]:
+             dry_order = self.create_dry_run_order(
+                 pair, ordertype, side, amount, self.price_to_precision(pair, rate), leverage
+             )
++            if position_side:
++                dry_order["positionSide"] = position_side
+             return dry_order
+ 
+         params = self._get_params(side, ordertype, leverage, reduceOnly, time_in_force)
++        if position_side:
++            params["positionSide"] = position_side
++            # Binance hedge mode rejects reduceOnly alongside positionSide
++            # (-1106); side + positionSide already define the closing direction.
++            params.pop("reduceOnly", None)
+ 
+         try:
+             # Set the precision for amount and price(rate) as accepted by the exchange
+@@ -1563,6 +1571,7 @@ class Exchange:
+         order_types: dict,
+         side: BuySell,
+         leverage: float,
++        position_side: str | None = None,
+     ) -> CcxtOrder:
+         """
+         creates a stoploss order.
+@@ -1602,13 +1611,17 @@ class Exchange:
+                 stop_price=stop_price_norm,
+                 leverage=leverage,
+             )
++            if position_side:
++                dry_order["positionSide"] = position_side
+             return dry_order
+ 
+         try:
+             params = self._get_stop_params(
+                 side=side, ordertype=ordertype, stop_price=stop_price_norm
+             )
+-            if self.trading_mode == TradingMode.FUTURES:
++            if position_side:
++                params["positionSide"] = position_side
++            if self.trading_mode == TradingMode.FUTURES and not position_side:
+                 params["reduceOnly"] = True
+                 if "stoploss_price_type" in order_types and "stop_price_type_field" in self._ft_has:
+                     price_type = self._ft_has["stop_price_type_value_mapping"][
+@@ -3829,6 +3842,9 @@ class Exchange:
+             self._log_exchange_response("set_margin_mode", res)
+         except ccxt.DDoSProtection as e:
+             raise DDosProtection(e) from e
++        except ccxt.MarginModeAlreadySet:
++            # Margin type already matches the requested mode - treat as success.
++            logger.debug(f"Margin mode for {pair} already set to {margin_mode.value}.")
+         except (ccxt.BadRequest, ccxt.OperationRejected) as e:
+             if not accept_fail:
+                 raise TemporaryError(
+@@ -4041,7 +4057,18 @@ class Exchange:
+             liquidation_price_buffer = (
+                 liquidation_price - buffer_amount if is_short else liquidation_price + buffer_amount
+             )
+-            return max(liquidation_price_buffer, 0.0)
++            liquidation_price_buffer = max(liquidation_price_buffer, 0.0)
++            # Cross-margin accounts can report liquidation prices absurdly far
++            # from the entry (e.g. 100x the price). freqtrade's exit logic assumes
++            # the liquidation price sits on the losing side of the entry, so a
++            # wrong-side or wildly deviating value would trigger a bogus
++            # "liquidation" exit on every tick. Treat implausible values as
++            # "no liquidation price".
++            if is_short:
++                plausible = open_rate < liquidation_price_buffer <= open_rate * 10
++            else:
++                plausible = 0 < liquidation_price_buffer < open_rate
++            return liquidation_price_buffer if plausible else None
+         else:
+             return None
+ 
+diff --git a/freqtrade/exchange/kucoin.py b/freqtrade/exchange/kucoin.py
+index e1fe469..a243b04 100644
+--- a/freqtrade/exchange/kucoin.py
++++ b/freqtrade/exchange/kucoin.py
+@@ -47,6 +47,7 @@ class Kucoin(Exchange):
+         time_in_force: str = "GTC",
+         reduceOnly: bool = False,
+         initial_order: bool = True,
++        position_side: str | None = None,
+     ) -> CcxtOrder:
+         res = super().create_order(
+             pair=pair,
+@@ -58,6 +59,7 @@ class Kucoin(Exchange):
+             reduceOnly=reduceOnly,
+             time_in_force=time_in_force,
+             initial_order=initial_order,
++            position_side=position_side,
+         )
+         # Kucoin returns only the order-id.
+         # ccxt returns status = 'closed' at the moment - which is information ccxt invented.
+diff --git a/freqtrade/freqtradebot.py b/freqtrade/freqtradebot.py
+index 360008d..4a04632 100644
+--- a/freqtrade/freqtradebot.py
++++ b/freqtrade/freqtradebot.py
+@@ -776,6 +776,7 @@ class FreqtradeBot(LoggingMixin):
+             current_exit_rate=current_exit_rate,
+             current_entry_profit=current_entry_profit,
+             current_exit_profit=current_exit_profit,
++            min_exit_stake=min_exit_stake,
+         )
+ 
+         if stake_amount is not None and stake_amount > 0.0:
+@@ -948,8 +949,13 @@ class FreqtradeBot(LoggingMixin):
+             time_in_force=time_in_force,
+             leverage=leverage,
+             initial_order=trade is None,
++            position_side=(
++                "SHORT" if is_short else "LONG"
++            ) if self.config.get("hedge_mode", False) else None,
+         )
+         order_obj = Order.parse_from_ccxt_object(order, pair, side, amount, enter_limit_requested)
++        if self.config.get("hedge_mode", False):
++            order_obj.position_side = "SHORT" if is_short else "LONG"
+         order_obj.ft_order_tag = enter_tag
+         order_id = order["id"]
+         order_status = order.get("status")
+@@ -997,8 +1003,13 @@ class FreqtradeBot(LoggingMixin):
+                 order, "average", "price", enter_limit_requested
+             )
+ 
+-        # Fee is applied twice because we make a LIMIT_BUY and LIMIT_SELL
+-        fee = self.exchange.get_fee(symbol=pair, taker_or_maker="maker")
++        # Match the exchange maker/taker tier to the order type.  This matters
++        # in dry-run because no exchange trade report is available to replace it.
++        fee = self.exchange.get_fee(symbol=pair, order_type=order_type)
++        exit_fee = self.exchange.get_fee(
++            symbol=pair,
++            order_type=self.strategy.order_types["exit"],
++        )
+         base_currency = self.exchange.get_pair_base_currency(pair)
+         open_date = datetime.now(UTC)
+ 
+@@ -1020,7 +1031,7 @@ class FreqtradeBot(LoggingMixin):
+                 is_open=True,
+                 amount_requested=amount_requested,
+                 fee_open=fee,
+-                fee_close=fee,
++                fee_close=exit_fee,
+                 open_rate=enter_limit_filled_price,
+                 open_rate_requested=enter_limit_requested,
+                 open_date=open_date,
+@@ -1030,6 +1041,9 @@ class FreqtradeBot(LoggingMixin):
+                 timeframe=timeframe_to_minutes(self.config["timeframe"]),
+                 leverage=leverage,
+                 is_short=is_short,
++                position_side=(
++                    "SHORT" if is_short else "LONG"
++                ) if self.config.get("hedge_mode", False) else None,
+                 trading_mode=self.trading_mode,
+                 funding_fees=funding_fees,
+                 amount_precision=self.exchange.get_precision_amount(pair),
+@@ -1426,11 +1440,18 @@ class FreqtradeBot(LoggingMixin):
+                 order_types=self.strategy.order_types,
+                 side=trade.exit_side,
+                 leverage=trade.leverage,
++                position_side=(
++                    trade.position_side or ("SHORT" if trade.is_short else "LONG")
++                ) if self.config.get("hedge_mode", False) else None,
+             )
+ 
+             order_obj = Order.parse_from_ccxt_object(
+                 stoploss_order, trade.pair, "stoploss", trade.amount, stop_price
+             )
++            if self.config.get("hedge_mode", False):
++                order_obj.position_side = trade.position_side or (
++                    "SHORT" if trade.is_short else "LONG"
++                )
+             trade.orders.append(order_obj)
+             return True
+         except InsufficientFundsError as e:
+@@ -2157,6 +2178,9 @@ class FreqtradeBot(LoggingMixin):
+                 reduceOnly=self.trading_mode == TradingMode.FUTURES,
+                 time_in_force=time_in_force,
+                 initial_order=False,
++                position_side=(
++                    trade.position_side or ("SHORT" if trade.is_short else "LONG")
++                ) if self.config.get("hedge_mode", False) else None,
+             )
+         except InsufficientFundsError as e:
+             logger.warning(f"Unable to place order {e}.")
+@@ -2166,6 +2190,10 @@ class FreqtradeBot(LoggingMixin):
+ 
+         self._exit_reason_cache[f"{trade.pair}_{trade.id}_{exit_reason}"] = dt_now()
+         order_obj = Order.parse_from_ccxt_object(order, trade.pair, trade.exit_side, amount, limit)
++        if self.config.get("hedge_mode", False):
++            order_obj.position_side = trade.position_side or (
++                "SHORT" if trade.is_short else "LONG"
++            )
+         order_obj.ft_order_tag = exit_reason
+         trade.orders.append(order_obj)
+ 
+diff --git a/freqtrade/optimize/backtesting.py b/freqtrade/optimize/backtesting.py
+index f4f5e9d..0fd58e7 100644
+--- a/freqtrade/optimize/backtesting.py
++++ b/freqtrade/optimize/backtesting.py
+@@ -255,6 +255,17 @@ class Backtesting:
+             self.fee = max(fee for fee in fees if fee is not None)
+             self.log_once(f"Using fee {self.fee:.4%} - worst case fee from exchange (lowest tier).")
+ 
++    def _get_order_fee(self, order_type: str) -> float:
++        """Return the configured or exchange fee for the actual order type."""
++        if self.config.get("fee", None) is not None:
++            return self.config["fee"]
++        taker_or_maker = "taker" if order_type == "market" else "maker"
++        fee = self.exchange.get_fee(
++            symbol=self.pairlists.whitelist[0],
++            taker_or_maker=taker_or_maker,
++        )
++        return self.fee if fee is None else fee
++
+     @staticmethod
+     def cleanup():
+         LoggingMixin.show_output = True
+@@ -893,6 +904,7 @@ class Backtesting:
+         self.order_id_counter += 1
+         exit_candle_time = sell_row[DATE_IDX].to_pydatetime()
+         order_type = self.strategy.order_types["exit"]
++        order_fee = self._get_order_fee(order_type)
+         close_rate = price_to_precision(
+             close_rate, trade.price_precision, trade.precision_mode_price
+         )
+@@ -923,7 +935,7 @@ class Backtesting:
+             amount=amount,
+             filled=0,
+             remaining=amount,
+-            cost=amount * close_rate * (1 + self.fee),
++            cost=amount * close_rate * (1 + order_fee),
+             ft_order_tag=exit_reason,
+         )
+         order._trade_bt = trade
+@@ -1092,6 +1104,8 @@ class Backtesting:
+         entry_tag = entry_tag1 or (row[ENTER_TAG_IDX] if len(row) >= ENTER_TAG_IDX + 1 else None)
+         # let's call the custom entry price, using the open price as default price
+         order_type = self.strategy.order_types["entry"]
++        entry_fee = self._get_order_fee(order_type)
++        exit_fee = self._get_order_fee(self.strategy.order_types["exit"])
+         pos_adjust = trade is not None and requested_rate is None
+ 
+         stake_amount_ = stake_amount or (trade.stake_amount if trade else 0.0)
+@@ -1173,8 +1187,8 @@ class Backtesting:
+                     stake_amount=stake_amount,
+                     amount=0,
+                     amount_requested=amount,
+-                    fee_open=self.fee,
+-                    fee_close=self.fee,
++                    fee_open=entry_fee,
++                    fee_close=exit_fee,
+                     is_open=True,
+                     enter_tag=entry_tag,
+                     timeframe=self.timeframe_min,
+@@ -1218,7 +1232,7 @@ class Backtesting:
+                 amount=amount,
+                 filled=0,
+                 remaining=amount,
+-                cost=amount * propose_rate * (1 + self.fee),
++                cost=amount * propose_rate * (1 + entry_fee),
+                 ft_order_tag=entry_tag,
+             )
+             order._trade_bt = trade
+@@ -1632,6 +1646,7 @@ class Backtesting:
+                     trade_dir = self.check_for_trade_entry(row)
+                     pair_tradedir_cache[pair] = trade_dir
+                     self._capture_wallet(current_time, pair.split("/")[0], row[OPEN_IDX])
++                    self._capture_unrealized_pnl(current_time, pair, row[OPEN_IDX])
+ 
+                 else:
+                     # Detail candle - from cache.
+@@ -1694,6 +1709,37 @@ class Backtesting:
+         if total := self.wallets.get_total(currency):
+             self.wallet_captures.append((current_time, currency, price, total))
+ 
++    def _capture_unrealized_pnl(self, current_time: datetime, pair: str, price: float) -> None:
++        """
++        Capture unrealized profit of open futures trades as an extra stake-currency
++        wallet row, so wallet_stats (high/low balance, drawdown, sharpe) reflects
++        mark-to-market equity instead of realized cash only.
++
++        Spot trades are skipped: their base currency holding is already valued in
++        the wallet at the captured price, adding trade PnL would double count.
++        """
++        if self.dataprovider.runmode != RunMode.BACKTEST:
++            return
++        open_trades = LocalTrade.bt_trades_open_pp.get(pair)
++        if not open_trades:
++            return
++        total_upnl = 0.0
++        for trade in open_trades:
++            if (
++                trade.trading_mode != TradingMode.FUTURES
++                or not trade.amount
++                or not trade.open_trade_value
++            ):
++                continue
++            try:
++                total_upnl += trade.calculate_profit(price).profit_abs
++            except Exception:
++                continue
++        if total_upnl:
++            self.wallet_captures.append(
++                (current_time, self.strategy.config["stake_currency"], 1.0, total_upnl)
++            )
++
+     def backtest(
+         self, processed: dict, start_date: datetime, end_date: datetime
+     ) -> BacktestContentTypeIcomplete:
+@@ -1740,6 +1786,15 @@ class Backtesting:
+ 
+         self.handle_left_open(LocalTrade.bt_trades_open_pp, data=data)
+         self.wallets.update()
++        # Final capture after forced exits so wallet stats include the last
++        # realized profits (the last candle capture can predate them).
++        # Use a distinct timestamp: wallet stats group by date and sum, so a
++        # same-timestamp stake snapshot would be double counted.
++        self._capture_wallet(
++            end_date + timedelta(microseconds=1),
++            self.strategy.config["stake_currency"],
++            1,
++        )
+ 
+         results = trade_list_to_dataframe(LocalTrade.bt_trades)
+         return {
+diff --git a/freqtrade/optimize/bt_progress.py b/freqtrade/optimize/bt_progress.py
+index a49fe0d..a2eb595 100644
+--- a/freqtrade/optimize/bt_progress.py
++++ b/freqtrade/optimize/bt_progress.py
+@@ -1,5 +1,9 @@
++import logging
++
+ from freqtrade.enums import BacktestState
+ 
++logger = logging.getLogger(__name__)
++
+ 
+ class BTProgress:
+     _action: BacktestState = BacktestState.STARTUP
+@@ -7,18 +11,32 @@ class BTProgress:
+     _max_steps: float = 0
+ 
+     def __init__(self):
+-        pass
++        self._last_emitted_pct = -1
+ 
+     def init_step(self, action: BacktestState, max_steps: float):
+         self._action = action
+         self._max_steps = max_steps
+         self._progress = 0
++        self._last_emitted_pct = -1
++        self._emit_progress()
+ 
+     def set_new_value(self, new_value: float):
+         self._progress = new_value
++        self._emit_progress()
+ 
+     def increment(self):
+         self._progress += 1
++        self._emit_progress()
++
++    def _emit_progress(self):
++        # 节流输出进度日志（每变化 1% 一行）：CLI stdout 无原生进度条，
++        # 后端靠解析 "BT_PROGRESS <action> <ratio>" 驱动前端真实进度条。
++        if self._max_steps <= 0:
++            return
++        pct = int(self.progress * 100)
++        if pct != self._last_emitted_pct:
++            self._last_emitted_pct = pct
++            logger.info(f"BT_PROGRESS {self._action} {self.progress:.4f}")
+ 
+     @property
+     def progress(self):
+diff --git a/freqtrade/persistence/custom_data.py b/freqtrade/persistence/custom_data.py
+index 17c0cbf..78309a0 100644
+--- a/freqtrade/persistence/custom_data.py
++++ b/freqtrade/persistence/custom_data.py
+@@ -87,6 +87,7 @@ class CustomDataWrapper:
+ 
+     use_db = True
+     custom_data: list[_CustomData] = []
++    custom_data_index: dict[tuple[int, str], _CustomData] = {}
+     unserialized_types = ["bool", "float", "int", "str"]
+ 
+     @staticmethod
+@@ -110,6 +111,7 @@ class CustomDataWrapper:
+         """
+         if not CustomDataWrapper.use_db:
+             CustomDataWrapper.custom_data = []
++            CustomDataWrapper.custom_data_index = {}
+ 
+     @staticmethod
+     def delete_custom_data(trade_id: int) -> None:
+@@ -129,16 +131,16 @@ class CustomDataWrapper:
+             ).all()
+ 
+         else:
+-            filtered_custom_data = [
+-                data_entry
+-                for data_entry in CustomDataWrapper.custom_data
+-                if (data_entry.ft_trade_id == trade_id)
+-            ]
+             if key is not None:
++                data_entry = CustomDataWrapper.custom_data_index.get(
++                    (trade_id, key.casefold())
++                )
++                filtered_custom_data = [data_entry] if data_entry is not None else []
++            else:
+                 filtered_custom_data = [
+                     data_entry
+-                    for data_entry in filtered_custom_data
+-                    if (data_entry.cd_key.casefold() == key.casefold())
++                    for data_entry in CustomDataWrapper.custom_data
++                    if (data_entry.ft_trade_id == trade_id)
+                 ]
+         return [CustomDataWrapper._convert_custom_data(d) for d in filtered_custom_data]
+ 
+@@ -179,4 +181,7 @@ class CustomDataWrapper:
+         else:
+             if not custom_data:
+                 CustomDataWrapper.custom_data.append(data_entry)
++                CustomDataWrapper.custom_data_index[
++                    (data_entry.ft_trade_id, key.casefold())
++                ] = data_entry
+             # Existing data will have updated interactively.
+diff --git a/freqtrade/persistence/migrations.py b/freqtrade/persistence/migrations.py
+index b7c1990..fa99ef4 100644
+--- a/freqtrade/persistence/migrations.py
++++ b/freqtrade/persistence/migrations.py
+@@ -137,6 +137,7 @@ def migrate_trades_and_orders_table(
+     realized_profit = get_column_def(cols, "realized_profit", "0.0")
+ 
+     trading_mode = get_column_def(cols, "trading_mode", "null")
++    position_side = get_column_def(cols, "position_side", "null")
+ 
+     # Leverage Properties
+     leverage = get_column_def(cols, "leverage", "1.0")
+@@ -212,7 +213,7 @@ def migrate_trades_and_orders_table(
+             trading_mode, leverage, liquidation_price, is_short,
+             interest_rate, funding_fees, funding_fee_running, realized_profit,
+             amount_precision, price_precision, precision_mode, precision_mode_price, contract_size,
+-            max_stake_amount, record_version
++            max_stake_amount, record_version, position_side
+             )
+         select id, lower(exchange), pair, {base_currency} base_currency,
+             {stake_currency} stake_currency,
+@@ -243,11 +244,26 @@ def migrate_trades_and_orders_table(
+             {amount_precision} amount_precision, {price_precision} price_precision,
+             {precision_mode} precision_mode, {precision_mode_price} precision_mode_price,
+             {contract_size} contract_size, {max_stake_amount} max_stake_amount,
+-            {record_version} record_version
++            {record_version} record_version, {position_side} position_side
+             from {trade_back_name}
+             """
+             )
+         )
++        # Older databases can have the new column absent (or contain NULL for
++        # rows created before explicit hedge direction was persisted). Preserve
++        # the legacy is_short value as the canonical position direction.
++        connection.execute(
++            text(
++                """
++                update trades
++                set position_side = case
++                    when is_short then 'SHORT'
++                    else 'LONG'
++                end
++                where position_side is null
++                """
++            )
++        )
+ 
+     migrate_orders_table(engine, order_back_name, cols_order)
+     set_sequence_ids(engine, order_id, trade_id)
+@@ -271,6 +287,7 @@ def migrate_orders_table(engine, table_back_name: str, cols_order: list):
+     ft_price = get_column_def(cols_order, "ft_price", "coalesce(price, 0.0)")
+     ft_cancel_reason = get_column_def(cols_order, "ft_cancel_reason", "null")
+     ft_order_tag = get_column_def(cols_order, "ft_order_tag", "null")
++    position_side = get_column_def(cols_order, "position_side", "null")
+ 
+     # sqlite does not support literals for booleans
+     with engine.begin() as connection:
+@@ -280,14 +297,14 @@ def migrate_orders_table(engine, table_back_name: str, cols_order: list):
+             insert into orders (id, ft_trade_id, ft_order_side, ft_pair, ft_is_open, order_id,
+             status, symbol, order_type, side, price, amount, filled, average, remaining, cost,
+             stop_price, order_date, order_filled_date, order_update_date, ft_fee_base, funding_fee,
+-            ft_amount, ft_price, ft_cancel_reason, ft_order_tag
++            ft_amount, ft_price, ft_cancel_reason, ft_order_tag, position_side
+             )
+             select id, ft_trade_id, ft_order_side, ft_pair, ft_is_open, order_id,
+             status, symbol, order_type, side, price, amount, filled, {average} average, remaining,
+             cost, {stop_price} stop_price, order_date, order_filled_date,
+             order_update_date, {ft_fee_base} ft_fee_base, {funding_fee} funding_fee,
+             {ft_amount} ft_amount, {ft_price} ft_price, {ft_cancel_reason} ft_cancel_reason,
+-            {ft_order_tag} ft_order_tag
++            {ft_order_tag} ft_order_tag, {position_side} position_side
+             from {table_back_name}
+             """
+             )
+@@ -433,7 +450,11 @@ def check_migrate(engine: Engine, decl_base, previous_tables: list[str]) -> None
+     # if ('orders' not in previous_tables
+     # or not has_column(cols_orders, 'funding_fee')):
+     migrating = False
+-    if not has_column(cols_trades, "record_version"):
++    if (
++        not has_column(cols_trades, "record_version")
++        or not has_column(cols_trades, "position_side")
++        or not has_column(cols_orders, "position_side")
++    ):
+         # if not has_column(cols_orders, "ft_order_tag"):
+         migrating = True
+         logger.info(
+diff --git a/freqtrade/persistence/trade_model.py b/freqtrade/persistence/trade_model.py
+index fc5de10..423447f 100644
+--- a/freqtrade/persistence/trade_model.py
++++ b/freqtrade/persistence/trade_model.py
+@@ -101,6 +101,7 @@ class Order(ModelBase):
+     symbol: Mapped[str | None] = mapped_column(String(25), nullable=True)
+     order_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
+     side: Mapped[str] = mapped_column(String(25), nullable=True)
++    position_side: Mapped[str | None] = mapped_column(String(10), nullable=True)
+     price: Mapped[float | None] = mapped_column(Float(), nullable=True)
+     average: Mapped[float | None] = mapped_column(Float(), nullable=True)
+     amount: Mapped[float | None] = mapped_column(Float(), nullable=True)
+@@ -206,6 +207,9 @@ class Order(ModelBase):
+         self.symbol = safe_value_fallback(order, "symbol", default_value=self.symbol)
+         self.order_type = safe_value_fallback(order, "type", default_value=self.order_type)
+         self.side = safe_value_fallback(order, "side", default_value=self.side)
++        self.position_side = safe_value_fallback(
++            order, "positionSide", default_value=self.position_side
++        )
+         self.price = safe_value_fallback(order, "price", default_value=self.price)
+         self.amount = safe_value_fallback(order, "amount", default_value=self.amount)
+         self.filled = safe_value_fallback(order, "filled", default_value=self.filled)
+@@ -253,6 +257,8 @@ class Order(ModelBase):
+                     "ft_order_type": "stoploss",
+                 }
+             )
++        if self.position_side:
++            order["positionSide"] = self.position_side
+ 
+         return order
+ 
+@@ -293,6 +299,7 @@ class Order(ModelBase):
+                         else None
+                     ),
+                     "order_type": self.order_type,
++                    "position_side": self.position_side,
+                     "price": self.price,
+                     "remaining": self.remaining,
+                     "ft_fee_base": self.ft_fee_base,
+@@ -641,6 +648,10 @@ class LocalTrade:
+     def __init__(self, **kwargs):
+         for key in kwargs:
+             setattr(self, key, kwargs[key])
++        # Older databases only have is_short. Normalize the explicit
++        # exchange-facing direction while keeping the legacy flag intact.
++        if not getattr(self, "position_side", None):
++            self.position_side = "SHORT" if self.is_short else "LONG"
+         self.recalc_open_trade_value()
+         self.orders = []
+         if self.trading_mode == TradingMode.MARGIN and self.interest_rate is None:
+@@ -749,6 +760,7 @@ class LocalTrade:
+             "interest_rate": self.interest_rate,
+             "liquidation_price": self.liquidation_price,
+             "is_short": self.is_short,
++            "position_side": getattr(self, "position_side", None),
+             "trading_mode": self.trading_mode,
+             "funding_fees": self.funding_fees,
+             "amount_precision": self.amount_precision,
+@@ -1633,6 +1645,7 @@ class LocalTrade:
+             interest_rate=data.get("interest_rate"),
+             liquidation_price=data.get("liquidation_price"),
+             is_short=data["is_short"],
++            position_side=data.get("position_side"),
+             trading_mode=data.get("trading_mode"),
+             funding_fees=data.get("funding_fees"),
+             amount_precision=data.get("amount_precision", None),
+@@ -1662,6 +1675,7 @@ class LocalTrade:
+                     else None
+                 ),
+                 order_type=order.get("order_type"),
++                position_side=order.get("position_side"),
+                 price=order.get("price", order.get("safe_price")),
+                 ft_price=order.get("price", order.get("safe_price")),
+                 remaining=order.get("remaining", 0.0),
+@@ -1759,6 +1773,7 @@ class Trade(ModelBase, LocalTrade):
+     # Leverage trading properties
+     leverage: Mapped[float] = mapped_column(Float(), nullable=True, default=1.0)
+     is_short: Mapped[bool] = mapped_column(nullable=False, default=False)
++    position_side: Mapped[str | None] = mapped_column(String(10), nullable=True)
+     liquidation_price: Mapped[float | None] = mapped_column(Float(), nullable=True)
+ 
+     # Margin Trading Properties
+diff --git a/freqtrade/resolvers/strategy_resolver.py b/freqtrade/resolvers/strategy_resolver.py
+index bdcf954..1d30eb2 100644
+--- a/freqtrade/resolvers/strategy_resolver.py
++++ b/freqtrade/resolvers/strategy_resolver.py
+@@ -84,6 +84,14 @@ class StrategyResolver(IResolver):
+         for attribute, default in attributes:
+             StrategyResolver._override_attribute_helper(strategy, config, attribute, default)
+ 
++        # Some user strategies deliberately use a different order type than the
++        # shared runtime config (for example, maker-only DCA vs. taker-only grid).
++        # Apply this after config overrides so their fee model cannot drift from
++        # the orders they actually submit.
++        strategy_order_types = getattr(strategy, "strategy_order_types", None)
++        if strategy_order_types:
++            strategy.order_types.update(strategy_order_types)
++
+         # Loop this list again to have output combined
+         for attribute, _ in attributes:
+             if attribute in config:
+diff --git a/freqtrade/rpc/api_server/api_schemas.py b/freqtrade/rpc/api_server/api_schemas.py
+index 5f4af98..66eca5e 100644
+--- a/freqtrade/rpc/api_server/api_schemas.py
++++ b/freqtrade/rpc/api_server/api_schemas.py
+@@ -283,6 +283,7 @@ class OrderSchema(BaseModel):
+     order_filled_timestamp: int | None = None
+     ft_fee_base: float | None = None
+     ft_order_tag: str | None = None
++    position_side: str | None = None
+ 
+ 
+ class TradeSchema(BaseModel):
+@@ -292,6 +293,7 @@ class TradeSchema(BaseModel):
+     quote_currency: str
+     is_open: bool
+     is_short: bool
++    position_side: str | None = None
+     exchange: str
+     amount: float
+     amount_requested: float
+diff --git a/freqtrade/rpc/rpc.py b/freqtrade/rpc/rpc.py
+index 44e6744..5405550 100644
+--- a/freqtrade/rpc/rpc.py
++++ b/freqtrade/rpc/rpc.py
+@@ -225,8 +225,13 @@ class RPC:
+                 # calculate profit and send message to user
+                 if trade.is_open:
+                     try:
++                        # The RPC status response is also used by the dashboard as
++                        # the authoritative displayed market price. Do not reuse
++                        # the trading-loop rate cache here: it can be several
++                        # minutes old, and separate Long/Short workers can then
++                        # show different prices for the same pair.
+                         current_rate: float = self._freqtrade.exchange.get_rate(
+-                            trade.pair, side="exit", is_short=trade.is_short, refresh=False
++                            trade.pair, side="exit", is_short=trade.is_short, refresh=True
+                         )
+                     except (ExchangeError, PricingError):
+                         current_rate = nan
+diff --git a/freqtrade/strategy/interface.py b/freqtrade/strategy/interface.py
+index 13f0ed4..523ec5e 100644
+--- a/freqtrade/strategy/interface.py
++++ b/freqtrade/strategy/interface.py
+@@ -1747,7 +1747,7 @@ class IStrategy(ABC, HyperStrategyMixin):
+             validator = StrategyResultValidator(
+                 pair_data, warn_only=not self.disable_dataframe_checks
+             )
+-            res[pair] = self.advise_indicators(pair_data.copy(), {"pair": pair}).copy()
++            res[pair] = self.advise_indicators(pair_data.copy(), {"pair": pair})
+             validator.assert_df(res[pair])
+         return res
+ 

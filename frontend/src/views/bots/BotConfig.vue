@@ -1,0 +1,1995 @@
+<template>
+  <div class="bot-config-page">
+    <!-- 顶部返回栏 -->
+    <div class="config-header">
+      <el-button :icon="ArrowLeft" text @click="goBack">返回列表</el-button>
+      <h2 class="config-title">{{ pageTitle }}</h2>
+    </div>
+
+    <div class="config-layout">
+      <!-- ============ 左列 ============ -->
+      <div class="config-left">
+        <el-card class="unified-card" shadow="never">
+          <template #header>
+            <div class="card-head">
+              <span class="card-head__title">基础配置</span>
+              <el-text type="info" size="small">
+                机器人信息 · 交易参数 · 机器人风控
+              </el-text>
+            </div>
+          </template>
+
+          <BotInfoSection
+            :config="botBaseInfo"
+            :accounts="exchangeAccounts"
+            :is-simulation="modeStore.isSimulation.value"
+            :is-dry-run="isDryRun"
+            :pair-select-mode="pairSelectMode"
+            :is-pair-selection-mode-locked="isPairSelectionModeLocked"
+            :is-single-pair="isSinglePair"
+            :pair-loading="pairLoading"
+            :pair-options="pairOptions"
+            :pair-option-label="pairOptionLabel"
+            :pair-option-taken="pairOptionTaken"
+            :strategy-type="strategyType"
+            :is-hedge-mode="isHedgeMode"
+            :remove-pair="removePair"
+            :exchange-label="exchangeLabel"
+            @update:pair-select-mode="pairSelectMode = $event"
+            @open-scanner="scannerVisible = true"
+            @open-hedge-scanner="hedgeScannerVisible = true"
+          />
+          <BotTradeSection
+            :config="botBaseInfo"
+            :risk="botRisk"
+            :strategy-type="strategyType"
+            :is-hedge-mode="isHedgeMode"
+            :is-locked="isLocked"
+            :is-scanner-like-mode="isScannerLikeMode"
+            :pair-select-mode="pairSelectMode"
+            :capital-min="capitalMin"
+            :capital-max="capitalMax"
+            :live-balance-loading="liveBalanceLoading"
+            :min-grid-capital="minGridCapital"
+            :grid-per-grid-text="gridPerGridText"
+            :current-strategy="currentStrategy"
+          />
+        </el-card>
+
+        <!-- ★ 策略配置区 -->
+        <el-card class="strategy-card" shadow="never">
+          <template #header>
+            <div class="card-head">
+              <span class="card-head__title">
+                {{ strategyDef.label }} 配置
+              </span>
+              <el-text type="info" size="small">
+                {{ botBaseInfo.direction === 'short' ? '空头策略' : '多头策略' }}
+              </el-text>
+            </div>
+          </template>
+
+          <component
+            :is="strategyDef.panel"
+            :config="strategyConfig"
+            :capital="isHedgeMode ? (botBaseInfo.capital / 2) : (isScannerMode ? (botBaseInfo.capital / Math.max(1, botBaseInfo.maxOpenTrades)) : botBaseInfo.capital)"
+            :pair="botBaseInfo.pair?.[0]?.name || botBaseInfo.pair?.[0] || ''"
+            :direction="isHedgeMode ? (strategyConfig.grid?.hedge_side === 'short' ? 'short' : 'long') : botBaseInfo.direction"
+            :bot-id="botId"
+            :leverage="botBaseInfo.leverage"
+            :is-scanner="isScannerLikeMode"
+            :hedge-mode="isHedgeMode"
+            :max-open-trades="isHedgeMode ? 1 : (botBaseInfo.maxOpenTrades || 1)"
+            @save="handleSaveStrategy"
+            @timeframe-change="onTimeframeChange"
+            @min-capital-change="onMinCapitalChange"
+          />
+        </el-card>
+      </div>
+
+      <!-- ============ 右列：回测区域 ============ -->
+      <div class="config-right">
+  <BacktestCard :jobs="backtestJobs" />
+      </div>
+    </div>
+
+    <!-- 底部保存栏 -->
+    <div class="save-footer">
+      <el-button
+        size="large"
+        :loading="downloading"
+        :disabled="backtesting"
+        @click="handleDownloadData"
+      >
+        <el-icon class="el-icon--left"><Download /></el-icon>
+        {{ downloading ? '下载中…' : '下载数据' }}
+      </el-button>
+
+      <el-button
+        size="large"
+        :loading="backtesting"
+        @click="handleBacktest"
+      >
+        <el-icon class="el-icon--left"><DataAnalysis /></el-icon>
+        {{ backtesting ? '回测中…' : '回测' }}
+      </el-button>
+
+      <el-button
+        type="primary"
+        size="large"
+        :loading="saving"
+        @click="handleSaveAndStart"
+      >
+        {{ submitButtonText }}
+      </el-button>
+    </div>
+
+    <GridScannerDialog
+      v-model="scannerVisible"
+      :direction="botBaseInfo.direction"
+      :taken-pairs="takenPairsPlain"
+      :initial-long="scannerTargets.long"
+      :initial-short="scannerTargets.short"
+      :initial-volume-top-n="scannerFilters.volumeTopN"
+      :initial-mcap-top-n="scannerFilters.mcapTopN"
+      :initial-accumulate="scannerAccumulate"
+      @confirm="handleScannerConfirm"
+    />
+
+    <HedgeScannerDialog
+      v-model="hedgeScannerVisible"
+      :taken-pairs="takenPairsPlain"
+      :initial-volume-top-n="scannerFilters.volumeTopN"
+      :initial-mcap-top-n="scannerFilters.mcapTopN"
+      @confirm="handleHedgeConfirm"
+    />
+  </div>
+</template>
+
+<script setup>
+/* ══════════════════════════════════════════════════════════════════
+ * 1. Imports
+ * ══════════════════════════════════════════════════════════════════ */
+import { ref, reactive, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
+import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
+import { ArrowLeft, DataAnalysis, Download, Loading, InfoFilled, Calendar, View } from '@element-plus/icons-vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { useExchangeAccounts } from '@/composables/useExchangeAccounts'
+import { BOT_DEFAULTS, RISK_DEFAULTS, getDirectionalDefaults } from '@/config/botDefaults.js'
+import { getStrategyDef } from '@/config/strategyRegistry.js'
+import {
+  startBacktest,
+  getBacktestProgress,
+  downloadBacktestReport,
+  downloadBacktestLogs,
+  cancelBacktest,
+  startDownload,
+  getDownloadProgress,
+  getJobLogs,
+  cancelDownload,
+  downloadData,
+  listBotJobs
+} from '@/api/backtest.js'
+import GridScannerDialog from './GridScannerDialog.vue'
+import HedgeScannerDialog from './HedgeScannerDialog.vue'
+import { Aim } from '@element-plus/icons-vue'
+import { useBotStore } from '@/stores/botStore.js'
+import { useModeStore } from '@/stores/modeStore'
+import axios from 'axios'
+import { logger } from '@/utils/logger'
+import { useBacktestJobs } from '@/composables/useBacktestJobs.js'
+import { useBotSaveFlow } from '@/composables/useBotSaveFlow.js'
+import BotInfoSection from '@/features/bot/components/BotInfoSection.vue'
+import BotTradeSection from '@/features/bot/components/BotTradeSection.vue'
+import BacktestCard from '@/features/backtest/components/BacktestCard.vue'
+
+/* ══════════════════════════════════════════════════════════════════
+ * 2. 常量 / 路由 / Store
+ * ══════════════════════════════════════════════════════════════════ */
+const API = ''
+
+// ★ 加载完成标志必须最先声明：后续 watch 回调与 9.5/15 装配注入在 setup 期
+//   会立即读取 loaded（经 useBotSaveFlow({ loaded })），声明靠后会命中 TDZ。
+const loaded = ref(false)
+const isInitialLoaded = ref(false)
+
+const route = useRoute()
+const router = useRouter()
+const { createBot, updateBot, fetchBots, state: botState } = useBotStore()
+const {
+  accounts: allExchangeAccounts,
+  defaultAccount,
+  getById: getExchangeAccount,
+  reload: reloadExchangeAccounts,
+} = useExchangeAccounts()
+const modeStore = useModeStore()
+const exchangeAccounts = computed(() =>
+  modeStore.isSimulation.value
+    ? allExchangeAccounts.value.filter(acc => acc.isSimulation)
+    : allExchangeAccounts.value.filter(acc => !acc.isSimulation)
+)
+const exchangeLabel = (v) => ({
+  binance: 'Binance',
+  okx: 'OKX',
+  bybit: 'Bybit',
+  kucoin: 'KuCoin',
+  gate: 'Gate.io',
+  huobi: 'HTX',
+}[v] || v)
+
+const pairSelectMode = ref('manual')
+const scannerVisible = ref(false)
+const hedgeScannerVisible = ref(false)
+// 多因子扫描目标数量（随策略配置持久化，默认 0）
+const scannerTargets = ref({ long: 0, short: 0 })
+const cachedScannerPairs = ref([])
+const cachedHedgePairs = ref([])
+const manualPairs = ref([])
+
+const scannerFilters = computed(() => {
+  const config = strategyType.value === 'grid'
+    ? (strategyConfig.grid || {})
+    : (strategyConfig.pair_switch || {})
+  return {
+    volumeTopN: Math.min(2000, Math.max(0, Number(config.scanner_volume_top_n ?? 200))),
+    mcapTopN: Math.min(2000, Math.max(0, Number(config.scanner_mcap_top_n ?? 200))),
+  }
+})
+
+// 「累积最优」模式：每次刷新按全池分数统一排名，持仓钉住，白名单上限=最大持仓数
+const scannerAccumulate = computed(() => {
+  const config = strategyType.value === 'grid'
+    ? (strategyConfig.grid || {})
+    : (strategyConfig.pair_switch || {})
+  return Boolean(config.scanner_accumulate)
+})
+
+// 注：交易方向→多因子目标数的清零 watcher 放在 botBaseInfo 声明之后注册，
+// 提前注册会在 setup 求值 getter 时命中 TDZ（Cannot access 'botBaseInfo' before initialization）。
+
+
+const DRY_RUN_VALUE = '__dry_run__'
+
+const goExchangeSettings = () => {
+  router.push('/settings/exchanges')
+}
+
+const normalizeTradingMode = (value) => {
+  const mode = String(value || '').toLowerCase()
+  return mode === 'spot' ? 'spot' : 'futures'
+}
+
+const normalizeLeverage = (value, tradingMode) => {
+  if (normalizeTradingMode(tradingMode) === 'spot') return 1
+  const leverage = Number(value)
+  if (!Number.isFinite(leverage)) return BOT_DEFAULTS.leverage
+  return Math.min(100, Math.max(1, Math.round(leverage)))
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * 3. 派生状态
+ * ══════════════════════════════════════════════════════════════════ */
+const botId = computed(() => route.params.id)
+// ★ 新增：判断当前是什么策略类型
+const strategyType = computed(() => route.query.strategyType || 'dca')
+const strategyDef = computed(() => getStrategyDef(strategyType.value))
+// 网格策略只有手动模式限制单币，多因子模式允许多个筛选结果。
+const isSinglePair = computed(() =>
+  !!strategyDef.value.singlePair && pairSelectMode.value === 'manual'
+)
+
+// 对冲模式：仅网格策略可用，单币多空对冲，保存时自动创建多/空两个机器人
+const isHedgeMode = computed(() =>
+  pairSelectMode.value === 'hedge' && strategyType.value === 'grid'
+)
+// 多因子/对冲都走「智能区间 + 动态白名单」的扫描器式配置
+const isScannerLikeMode = computed(() =>
+  ['scanner', 'hedge'].includes(pairSelectMode.value) && ['grid', 'dca'].includes(strategyType.value)
+)
+const isScannerMode = computed(() =>
+  pairSelectMode.value === 'scanner' && ['grid', 'dca'].includes(strategyType.value)
+)
+
+const copyFromId = computed(() => route.query.copyFrom)
+const isCopy = computed(() => !!copyFromId.value)
+const isEdit = computed(() => !!botId.value && !isCopy.value)
+
+const submitButtonText = computed(() => {
+  if (isEdit.value) return '保存配置'
+  return '创建机器人'
+})
+
+const pageTitle = computed(() => {
+  if (isEdit.value) return '编辑机器人'
+  if (isCopy.value) return '复制机器人'
+  return '新建机器人'
+})
+
+const gridPerGridText = computed(() => {
+  if (strategyType.value !== 'grid') return ''
+  const grid = strategyConfig.grid || {}
+  const gridCount = Math.max(1, Number(grid.grid_count || 20))
+  const capital = Number(botBaseInfo.value.capital || 0)
+
+  // ★ 核心修改：如果是多因子模式，总资金要按最大持仓数（币种数）均摊；
+  //   对冲模式拆分为多/空两个机器人，每个机器人只分到一半资金
+  let capitalPerPair = capital
+  if (isHedgeMode.value) {
+    capitalPerPair = capital / 2
+  } else if (pairSelectMode.value === 'scanner') {
+    capitalPerPair = capital / Math.max(1, Number(botBaseInfo.value.maxOpenTrades || 1))
+  }
+
+  const v = capitalPerPair / gridCount
+
+  if (!Number.isFinite(v) || v <= 0) return '—'
+  return `${v.toFixed(2)} USDT`
+})
+
+// 1. 增加状态
+const botStatus = ref('stopped') // 记录机器人运行状态
+const hasOpenPositions = ref(false) // 记录是否有持仓
+
+// 2. 增加判断计算属性
+const isLocked = computed(() => {
+  // 如果是编辑模式，且机器人运行中，且有持仓，则锁定
+  return isEdit.value && botStatus.value === 'running' && hasOpenPositions.value
+})
+const isPairSelectionModeLocked = computed(() =>
+  strategyType.value === 'grid' && isEdit.value && !isDraft.value
+)
+
+const dynamicMinGridCapital = ref(0)
+const onMinCapitalChange = (val) => {
+  dynamicMinGridCapital.value = Number(val) || 0
+}
+
+// 计算网格最低启动资金（UI展示与总控校验专用）
+const minGridCapital = computed(() => {
+  if (strategyType.value !== 'grid') return 0
+
+  const singlePairMin = Number(dynamicMinGridCapital.value) || 0
+
+  // ★ 核心修改：如果是多因子模式，总需求 = 单币要求 * 并发数量；
+  //   对冲模式 = 多/空两个机器人各自需要一份单币最低资金
+  if (pairSelectMode.value === 'scanner') {
+    const maxTrades = Math.max(1, Number(botBaseInfo.value.maxOpenTrades || 1))
+    return singlePairMin * maxTrades
+  }
+  if (isHedgeMode.value) {
+    return singlePairMin * 2
+  }
+
+  return singlePairMin
+})
+
+// 3. 修改 loadBotDetail 方法，获取持仓状态
+
+/* ══════════════════════════════════════════════════════════════════
+ * 4. 回测区间（已外提至 composables/useBacktestJobs.js，P1-4A）
+ * ══════════════════════════════════════════════════════════════════ */
+
+/* ══════════════════════════════════════════════════════════════════
+ * 7. 基础业务状态
+ * ══════════════════════════════════════════════════════════════════ */
+const botBaseInfo = ref({
+  name: '',
+  pair: [],
+  ...BOT_DEFAULTS,
+  capital: modeStore.isSimulation.value ? BOT_DEFAULTS.capital : null,
+  direction: 'long',
+  exchangeAccountId: modeStore.isSimulation.value ? DRY_RUN_VALUE : null,
+})
+
+const loadedDryRun = ref(null)
+
+/* ★ 编辑/复制时以机器人保存的 dryRun 为准，不能用空账户 ID 推断模式 */
+const isDryRun = computed(() => {
+  if (!isEdit.value && !isCopy.value) return modeStore.isSimulation.value
+  if (loadedDryRun.value !== null) return loadedDryRun.value
+  const v = botBaseInfo.value.exchangeAccountId
+  return v === DRY_RUN_VALUE
+})
+
+const isDraft = ref(false)
+
+const botRisk = ref({
+  ...RISK_DEFAULTS,
+})
+
+// ★ 单一配置对象（网格/DCA/未来类型共用）
+const strategyConfig = reactive(strategyDef.value.defaultConfig('long'))
+
+// ★ 兼容旧命名（DCA 特有的 amount_mode、currentConfig.entry 等仍在用）
+const currentConfig = computed(() => strategyConfig)
+const currentStrategy = computed(() => strategyConfig)
+
+// 交易方向单选（做多/做空）时，多因子目标数只保留该方向，反方向清零并同步落库字段，
+// 避免面板隐藏后旧目标数仍被保存/校验/后端扫描读到。
+// ⚠️ 必须注册在 botBaseInfo/strategyConfig 声明之后：watch getter 在 setup 期立即求值，
+// 提前注册会命中 const TDZ（Cannot access 'botBaseInfo' before initialization）。
+const loadPairs = async () => {
+  pairLoading.value = true
+  try {
+    const { data } = await axios.get(`${API}/exchange/pairs`, {
+      params: {
+        exchange: 'binance',
+        // ★ 核心修改：根据当前选择的模式传 spot 或 futures
+        market: botBaseInfo.value.tradingMode === 'spot' ? 'spot' : 'futures'
+      },
+    })
+    // 针对现货和合约的数据结构可能不同，这里做个兼容处理
+    pairOptions.value = (data || []).map(item => ({
+      name: item.name || item.symbol,
+      // 保留其他属性
+      ...item
+    }))
+  } catch (e) {
+    logger.error('load pairs failed', e)
+    ElMessage.error('加载交易对失败')
+  } finally {
+    pairLoading.value = false
+  }
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * 13. K 线周期切换（本地小函数，依赖 currentStrategy）
+ * ══════════════════════════════════════════════════════════════════ */
+const onTimeframeChange = async (newTf) => {
+  const oldTf = currentStrategy.value?.timeframe
+  if (!newTf || oldTf === newTf) return
+
+  try {
+    await ElMessageBox.confirm(
+      `K 线周期将从 ${oldTf} 切换到 ${newTf}。\n\n` +
+        `主周期变化后必须重新下载 ${newTf} 数据，回测才能正常运行。\n\n` +
+        `是否确认切换？`,
+      '请重新下载数据',
+      {
+        type: 'warning',
+        confirmButtonText: '确认切换',
+        cancelButtonText: '取消',
+      }
+    )
+  } catch {
+    return
+  }
+
+  currentStrategy.value.timeframe = newTf
+
+  ElMessage.warning({
+    message: `请点击「下载数据」按钮下载 ${newTf} 数据后再回测`,
+    duration: 5000,
+    showClose: true,
+  })
+}
+
+watch(
+  () => botBaseInfo.value.direction,
+  (dir) => {
+    if (dir === 'long') scannerTargets.value.short = 0
+    else if (dir === 'short') scannerTargets.value.long = 0
+    else return
+    const zeroed = dir === 'long' ? 'scanner_target_short' : 'scanner_target_long'
+    if (strategyConfig.grid) strategyConfig.grid[zeroed] = 0
+    if (strategyConfig.pair_switch) strategyConfig.pair_switch[zeroed] = 0
+  },
+)
+
+const pairOptions = ref([])
+const pairLoading = ref(false)
+
+// 同方向占用：已有非草稿机器人占用的 (交易对,方向) 在手动选币中灰化禁选；编辑时排除自身
+const takenPairSides = computed(() => {
+  const map = new Map()
+  const selfId = botId.value ? Number(botId.value) : null
+  for (const b of botState.bots || []) {
+    if (b.status === 'draft') continue
+    if (isEdit.value && selfId != null && Number(b.id) === selfId) continue
+    for (const item of b.pair || []) {
+      const name = typeof item === 'string' ? item : item?.name
+      if (!name) continue
+      const sides = new Set(map.get(name) || [])
+      const dir = typeof item === 'object' ? String(item.direction || '').toUpperCase() : ''
+      if (dir === 'LONG') sides.add('long')
+      else if (dir === 'SHORT') sides.add('short')
+      else {
+        if (b.enableLong) sides.add('long')
+        if (b.enableShort) sides.add('short')
+      }
+      map.set(name, sides)
+    }
+  }
+  return map
+})
+// 模板绑定专用：computed 在模板自动解包，Map 需转普通对象给弹窗 prop
+const takenPairsPlain = computed(() => Object.fromEntries([...takenPairSides.value].map(([k, v]) => [k, [...v]])))
+const currentSides = computed(() => {
+  if (isHedgeMode.value) return ['long', 'short']
+  const d = botBaseInfo.value.direction
+  return d === 'both' ? ['long', 'short'] : [d]
+})
+const isPairTaken = (name) => {
+  const taken = takenPairSides.value.get(name)
+  return !!taken && currentSides.value.some(s => taken.has(s))
+}
+const pairTakenHint = (name) => {
+  const taken = takenPairSides.value.get(name)
+  if (!taken) return ''
+  return currentSides.value.filter(s => taken.has(s)).map(s => s === 'long' ? '做多' : '做空').join('/')
+}
+// 对冲模式需多+空均空闲才可选；普通模式按当前方向判断
+const pairOptionTaken = (name) => {
+  if (isHedgeMode.value) {
+    const taken = takenPairSides.value.get(name)
+    return !!taken && taken.size > 0
+  }
+  return isPairTaken(name)
+}
+const pairOptionLabel = (name) => pairOptionTaken(name) ? `${name}（已有${pairTakenHint(name) || '同方向'}机器人·禁选）` : name
+const liveAvailableBalance = ref(null)
+const liveBalanceLoading = ref(false)
+const capitalMin = computed(() => {
+  if (isDryRun.value) return 1
+  const balance = Number(liveAvailableBalance.value)
+  return Number.isFinite(balance) && balance < 1 ? 0 : 1
+})
+const capitalMax = computed(() => {
+  if (isDryRun.value) return undefined
+  const balance = Number(liveAvailableBalance.value)
+  // 如果余额小于 1，就不要限制最大值了，允许用户手动输入测试
+  return Number.isFinite(balance) && balance >= 1 ? balance : undefined
+})
+
+const loadLiveBalance = async () => {
+  liveAvailableBalance.value = null
+  // 如果是模拟盘直接返回
+  if (isDryRun.value) return
+
+  // ★ 核心修改：如果是编辑已保存的实盘机器人，不需要去重新获取可用余额限制，
+  // 直接保留数据库里的资金即可。
+  if (isEdit.value && !isDraft.value) {
+    return
+  }
+
+  botBaseInfo.value.capital = null
+  const account = getExchangeAccount(botBaseInfo.value.exchangeAccountId)
+  if (!account?.apiKey || !account?.apiSecret) return
+
+  liveBalanceLoading.value = true
+  try {
+    const { data } = await axios.post(`${API}/exchange/balance`, {
+      exchange: account.exchange,
+      apiKey: account.apiKey,
+      apiSecret: account.apiSecret,
+      passphrase: account.passphrase || '',
+      tradingMode: botBaseInfo.value.tradingMode,
+    })
+    liveAvailableBalance.value = Number(data.free || 0)
+
+    // ★ 优化：如果是新建草稿，拉到余额后自动填满最大资金
+    if (isDraft.value && liveAvailableBalance.value > 0) {
+      botBaseInfo.value.capital = liveAvailableBalance.value
+    }
+  } catch (e) {
+    liveAvailableBalance.value = null
+    ElMessage.error(e?.response?.data?.detail || '获取交易所可用资金失败')
+  } finally {
+    liveBalanceLoading.value = false
+  }
+}
+
+watch(
+  [modeStore.mode, () => botBaseInfo.value.exchangeAccountId, () => botBaseInfo.value.tradingMode],
+  async () => {
+    // ★ 核心修复 1：如果页面还没加载完，绝对不执行重置资金的逻辑
+    if (!isInitialLoaded.value) return
+
+    // ★ 核心修复 2：只有当它是「新建草稿」时，才需要重置资金并重新拉取
+    // 只要 !isDraft.value 说明是已保存的配置，坚决不动它的资金！
+    if (!isDryRun.value && isDraft.value) {
+      botBaseInfo.value.capital = null
+      await loadLiveBalance()
+    }
+  }
+)
+
+/* ══════════════════════════════════════════════════════════════════
+ * 8. 方向相关字段
+ * ══════════════════════════════════════════════════════════════════ */
+const sideFields = reactive({
+  long: { entryRsiValue: getDirectionalDefaults('long').entryRsiValue, dcaLevels: [] },
+  short: { entryRsiValue: getDirectionalDefaults('short').entryRsiValue, dcaLevels: [] },
+})
+
+const defaultRsiLimit = (dir) => getDirectionalDefaults(dir).rsiLimit
+const defaultJLimit = (dir) => getDirectionalDefaults(dir).jLimit
+const defaultEntryRsi = (dir) => getDirectionalDefaults(dir).entryRsiValue
+
+/* ══════════════════════════════════════════════════════════════════
+ * 9.5 保存编排装配（P1-4B）：构造/快照/校验/同步/详情解析已外提
+ * composables/useBotSaveFlow.js；此处仅注入依赖并解构。
+ * parseCfg/deepMerge/stableStringify 仍在本地（被详情解析与方向 watch 共用）。
+ * ══════════════════════════════════════════════════════════════════ */
+const {
+  syncing,
+  savedPayload: _savedPayload,
+  buildPayload,
+  buildHedgePayloads,
+  currentPayloadSnapshot: _currentPayloadSnapshot,
+  updateSnapshot,
+  hasChanges,
+  validate,
+  revertToSnapshot,
+  saveHedgeBots,
+  saveAndRestart,
+  syncConfig,
+  handleScannerConfirm,
+  handleHedgeConfirm,
+  removePair,
+  loadBotDetail,
+  handleSaveAndStart: _handleSaveAndStartRaw,
+  discardDraftIfNeeded,
+  goBack,
+  skipLeaveGuard,
+} = useBotSaveFlow({
+  botId,
+  isCopy,
+  copyFromId,
+  isEdit,
+  strategyType,
+  strategyDef,
+  botBaseInfo,
+  botRisk,
+  strategyConfig,
+  pairSelectMode,
+  scannerTargets,
+  cachedScannerPairs,
+  cachedHedgePairs,
+  manualPairs,
+  getExchangeAccount,
+  isDryRun,
+  isHedgeMode,
+  isScannerMode,
+  scannerFilters,
+  scannerAccumulate,
+  isSinglePair,
+  minGridCapital,
+  isDraft,
+  loaded,
+  loadedDryRun,
+  botStatus,
+  hasOpenPositions,
+  sideFields,
+  defaultRsiLimit,
+  defaultJLimit,
+  defaultEntryRsi,
+  normalizeLeverage,
+  normalizeTradingMode,
+  exchangeAccounts,
+  DRY_RUN_VALUE,
+  scannerVisible,
+  hedgeScannerVisible,
+  createBot,
+  updateBot,
+  router,
+  route,
+})
+// handleSaveAndStart 需知道 saving/saved/backtesting 状态，装配时注入
+const handleSaveAndStart = () => _handleSaveAndStartRaw({ saving, saved, backtesting })
+
+/* ══════════════════════════════════════════════════════════════════
+ * 9. 工具函数
+ * ══════════════════════════════════════════════════════════════════ */
+function debounce(fn, wait = 600) {
+  let t = null
+  return (...args) => {
+    if (t) clearTimeout(t)
+    t = setTimeout(() => fn(...args), wait)
+  }
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * 10. 实时同步防抖（config 变更 → 600ms 后 syncConfig 落库）
+ * ══════════════════════════════════════════════════════════════════ */
+const syncConfigDebounced = debounce((...args) => syncConfig(...args), 600)
+
+const parseCfg = (v) => {
+  if (!v) return null
+  if (typeof v === 'string') {
+    try {
+      return JSON.parse(v)
+    } catch {
+      return null
+    }
+  }
+  return v
+}
+
+const deepMerge = (target, source) => {
+  if (!source || typeof source !== 'object') return target
+  for (const key of Object.keys(source)) {
+    const sv = source[key]
+    const tv = target[key]
+    if (
+      sv &&
+      typeof sv === 'object' &&
+      !Array.isArray(sv) &&
+      tv &&
+      typeof tv === 'object' &&
+      !Array.isArray(tv)
+    ) {
+      deepMerge(tv, sv)
+    } else {
+      target[key] = sv
+    }
+  }
+  return target
+}
+
+const stableStringify = (obj) => {
+  if (obj === null || typeof obj !== 'object') return JSON.stringify(obj)
+  if (Array.isArray(obj)) {
+    return '[' + obj.map(stableStringify).join(',') + ']'
+  }
+  const keys = Object.keys(obj).sort()
+  return '{' + keys.map(k => JSON.stringify(k) + ':' + stableStringify(obj[k])).join(',') + '}'
+}
+
+const profitClass = (val) => {
+  if (val > 0) return 'is-profit'
+  if (val < 0) return 'is-loss'
+  return ''
+}
+
+const formatElapsed = (sec) => {
+  const s = Number(sec) || 0
+  if (s < 60) return `${s.toFixed(1)}s`
+  const m = Math.floor(s / 60)
+  const r = (s % 60).toFixed(0)
+  return `${m}m ${r}s`
+}
+
+/** 策略面板 @save 占位回显（策略参数变更即时由实时同步落库，无需整表保存）。 */
+const handleSaveStrategy = () => {
+  ElMessage.success('策略已更新')
+}
+
+/**
+ * 退出原因枚举 → 中文标签
+ * 对应后端 DcaTpBotBase 里 order_filled / custom_exit 写入的 tag
+ */
+const exitReasonLabel = (reason) => {
+  if (!reason) return '-'
+  const s = String(reason)
+
+  if (s === 'stop_loss') return 'ROI 止损'
+  if (s === 'time_stop') return '时间止损'
+
+  // ★ 新增：网格相关
+  if (s === 'grid_stop_lower') return '网格跌破下沿'
+  if (s === 'grid_stop_upper') return '网格涨破上沿'
+  if (s === 'grid_pair_tp') return '单币止盈全平'
+  if (s.startsWith('grid_reduce_lv')) return `网格减仓 格${s.slice(14)}`
+  if (s.startsWith('grid_add_lv')) return `网格加仓 格${s.slice(11)}`
+  if (s.startsWith('grid_tp_lv')) return `网格止盈 格${s.slice(10)}`
+
+  if (s.startsWith('tp_afterDCA')) return 'DCA 后止盈'
+  if (s.startsWith('tp_')) return 'ROI 止盈'
+  if (s.startsWith('dca_u=')) return `DCA 第 ${s.slice(6)} 层`
+  if (s.startsWith('dca')) return 'DCA 加仓'
+  if (s.startsWith('trend_add')) return '趋势加仓'
+  if (s.startsWith('kdj_reduce')) return 'KDJ 减仓'
+  if (s.startsWith('rebuy_')) return '浮盈回补'
+  return s
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * 10. Payload 构造 / 快照
+ * ══════════════════════════════════════════════════════════════════ */
+
+watch(
+  () => [botBaseInfo.value, botRisk.value, strategyConfig],
+  () => {
+    if (!loaded.value) return
+
+    if (backtesting.value) {
+      configDirtyDuringBacktest.value = true
+      logger.log('[backtest] 回测中，配置改动已记录待同步')
+      return
+    }
+
+    syncConfigDebounced()
+  },
+  { deep: true }
+)
+
+watch(
+  () => strategyConfig.entry?.rsi?.value,
+  (val) => {
+    if (strategyType.value !== 'dca') return   // ★ 新增
+    if (!loaded.value) return
+    if (val == null) return
+    const dir = botBaseInfo.value.direction === 'both'
+      ? 'long'
+      : botBaseInfo.value.direction
+    if (sideFields[dir].entryRsiValue === val) return
+    sideFields[dir].entryRsiValue = val
+  }
+)
+
+watch(
+  () => (strategyConfig.dca?.levels || []).map((lv) => ({
+    rsi_limit: lv.rsi_limit,
+    j_limit: lv.j_limit,
+  })),
+  (newArr) => {
+    if (strategyType.value !== 'dca') return   // ★ 新增
+    if (!loaded.value) return
+    if (!newArr) return
+    const dir = botBaseInfo.value.direction === 'both'
+      ? 'long'
+      : botBaseInfo.value.direction
+
+    if (sideFields[dir].dcaLevels.length !== newArr.length) {
+      sideFields[dir].dcaLevels = newArr.map((x) => ({ ...x }))
+      return
+    }
+    const same = newArr.every((x, i) => {
+      const y = sideFields[dir].dcaLevels[i]
+      return y && y.rsi_limit === x.rsi_limit && y.j_limit === x.j_limit
+    })
+    if (same) return
+    sideFields[dir].dcaLevels = newArr.map((x) => ({ ...x }))
+  },
+  { deep: true }
+)
+
+watch(
+  () => botBaseInfo.value.tradingMode,
+  async (mode, oldMode) => {
+    if (mode === oldMode) return;
+
+    // 1. 清空当前已选交易对（防止现货选中的拿到合约去跑报错）
+    botBaseInfo.value.pair = []
+
+    // 2. 切换杠杆和方向逻辑（保留你原有的）
+    if (mode === 'spot') {
+      if (botBaseInfo.value.direction === 'short') {
+        botBaseInfo.value.direction = 'long'
+        ElMessage.info('现货模式不支持做空，已切换为做多')
+      }
+      botBaseInfo.value.leverage = 1
+      botBaseInfo.value.marginMode = 'cross'
+    } else {
+      if (!botBaseInfo.value.leverage || botBaseInfo.value.leverage < 2) {
+        botBaseInfo.value.leverage = 5
+      }
+    }
+
+    // ★ 核心新增：重新请求对应市场的交易对列表
+    await loadPairs()
+  }
+)
+
+watch(
+  () => botBaseInfo.value.direction,
+  (dir, oldDir) => {
+    const configDir = dir === 'both' ? 'long' : dir
+    if (strategyType.value !== 'dca') return   // ★ 新增
+    if (!loaded.value) return
+    if (dir === oldDir) return
+
+    const newFields = sideFields[configDir]
+
+    if (strategyConfig.entry?.rsi) {           // ★ localConfig → strategyConfig
+      strategyConfig.entry.rsi.value = newFields.entryRsiValue
+    }
+
+    const curLevels = strategyConfig.dca?.levels || []   // ★ localConfig → strategyConfig
+    if (curLevels.length > 0) {
+      if (newFields.dcaLevels.length !== curLevels.length) {
+        newFields.dcaLevels = curLevels.map(() => ({
+          rsi_limit: defaultRsiLimit(dir),
+          j_limit: defaultJLimit(dir),
+        }))
+      }
+      curLevels.forEach((lv, i) => {
+        const src = newFields.dcaLevels[i] || {}
+        lv.rsi_limit = src.rsi_limit ?? defaultRsiLimit(dir)
+        lv.j_limit = src.j_limit ?? defaultJLimit(dir)
+      })
+    }
+
+    strategyConfig.side = configDir            // ★ localConfig → strategyConfig
+    logger.log(`[direction] 切换到 ${configDir}，已换入方向相关字段`)
+  }
+)
+
+watch(pairSelectMode, (mode, oldMode) => {
+  const toNames = (arr) => (Array.isArray(arr) ? arr : []).map(p => typeof p === 'string' ? p : p.name)
+  const isObjPairs = Array.isArray(botBaseInfo.value.pair)
+    && botBaseInfo.value.pair.length > 0
+    && typeof botBaseInfo.value.pair[0] === 'object'
+
+  // 离开对象型模式（scanner/hedge）前，把当前交易对缓存回各自的缓存位
+  const stashOutgoing = () => {
+    if (!isObjPairs) return
+    if (oldMode === 'hedge') {
+      cachedHedgePairs.value = JSON.parse(JSON.stringify(botBaseInfo.value.pair))
+    } else if (oldMode === 'scanner') {
+      cachedScannerPairs.value = JSON.parse(JSON.stringify(botBaseInfo.value.pair))
+    }
+  }
+
+  if (mode === 'manual') {
+    stashOutgoing()
+    if (oldMode !== 'hedge' && oldMode !== 'scanner') {
+      manualPairs.value = toNames(botBaseInfo.value.pair)
+    }
+    botBaseInfo.value.pair = JSON.parse(JSON.stringify(manualPairs.value))
+    botBaseInfo.value.maxOpenTrades = 1
+    if (botBaseInfo.value.direction === 'both') botBaseInfo.value.direction = 'long'
+  } else if (mode === 'hedge') {
+    stashOutgoing()
+    if (oldMode === 'manual' || oldMode === undefined) {
+      manualPairs.value = toNames(botBaseInfo.value.pair)
+    }
+    botBaseInfo.value.pair = cachedHedgePairs.value.length > 0
+      ? JSON.parse(JSON.stringify(cachedHedgePairs.value))
+      : []
+    botBaseInfo.value.maxOpenTrades = 1
+    botBaseInfo.value.direction = 'both'
+    if (botBaseInfo.value.tradingMode === 'spot') {
+      botBaseInfo.value.tradingMode = 'futures'
+      ElMessage.info('对冲模式需要合约交易（含做空），已切换为合约模式')
+    }
+  } else if (mode === 'scanner') {
+    stashOutgoing()
+    if (oldMode === 'manual' || oldMode === undefined || oldMode === 'hedge') {
+      if (oldMode !== 'hedge') {
+        manualPairs.value = toNames(botBaseInfo.value.pair)
+      }
+    }
+    if (cachedScannerPairs.value.length > 0) {
+      botBaseInfo.value.pair = JSON.parse(JSON.stringify(cachedScannerPairs.value))
+      // 保留独立设置的最大持仓数；非法时使用通用默认值
+      const mot = Number(botBaseInfo.value.maxOpenTrades)
+      if (!Number.isInteger(mot) || mot < 1) {
+        botBaseInfo.value.maxOpenTrades = Math.max(1, Number(BOT_DEFAULTS.maxOpenTrades) || 1)
+      }
+      if (strategyType.value === 'grid') {
+        if (botBaseInfo.value.direction === 'both') botBaseInfo.value.direction = 'long'
+      } else {
+        const longs = botBaseInfo.value.pair.filter(p => p.direction === 'LONG').length
+        const shorts = botBaseInfo.value.pair.filter(p => p.direction === 'SHORT').length
+        if (longs > 0 && shorts > 0) botBaseInfo.value.direction = 'both'
+        else if (shorts > 0) botBaseInfo.value.direction = 'short'
+        else botBaseInfo.value.direction = 'long'
+      }
+    } else {
+      botBaseInfo.value.pair = []
+    }
+  }
+})
+
+/* ══════════════════════════════════════════════════════════════════
+ * 15. 回测（编排已外提至 composables/useBacktestJobs.js，P1-4A；
+ * 此处装配：依赖注入 + 回测结束补同步接线）
+ * ══════════════════════════════════════════════════════════════════ */
+// loaded/isInitialLoaded 必须在所有 watch/getter 求值之前声明：
+// watch 回调引用它们虽属惰性，但 9.5/15 装配注入对象在 setup 期立即读取
+// loaded（经 useBotSaveFlow 的 deps.loaded），TDZ 会抛 ReferenceError。
+const backtestJobs = useBacktestJobs({
+  botId,
+  getSyncConfig: (opts) => syncConfig(opts),
+  getHedgePayloads: () => buildHedgePayloads(),
+  getIsHedge: () => isHedgeMode.value,
+  getIsDraft: () => isDraft.value,
+  getStrategyType: () => strategyType.value,
+  getDirection: () => botBaseInfo.value.direction,
+  getTimeframe: () => currentStrategy.value.timeframe,
+  getBotBaseInfo: () => ({ tradingMode: botBaseInfo.value.tradingMode, pair: botBaseInfo.value.pair, risk: botRisk.value }),
+  getPairSelectMode: () => pairSelectMode.value,
+  getStrategyConfig: () => strategyConfig,
+  formatElapsed,
+})
+const {
+  downloading, downloadJobId, downloadStage, downloadPercent, downloadElapsed,
+  downloadProgressCurrent, downloadProgressTotal, downloadLogsVisible,
+  downloadLogText, downloadLogPanel, downloadExcludedPairs, downloadExcludedSummary,
+  backtesting, backtestResult, backtestJobId, backtestStage, backtestPercent,
+  backtestElapsed, backtestError, backtestErrorStage, downloadingReport,
+  downloadingLogs, isAnyRunning, backtestExcludedPairs, backtestExcludedSummary,
+  backtestLogsVisible, backtestLogText, backtestLogPanel,
+  rangePreset, backtestRange, customStart, customEnd, displayRange,
+  equityCurve, equityCurvePoints, hedgeLegTrades, hedgeLegProfit, hedgeLegProfitText,
+  saving, saved,
+  handleDownloadLogScroll, handleBacktestLogScroll,
+  toggleDownloadLogs, toggleBacktestLogs,
+  handleBacktest, handleCancelBacktest, handleDownloadBacktestReport,
+  handleDownloadBacktestLogs, handleDownloadData, handleCancelDownload,
+  restoreActiveJobs, startDownloadPolling, startPolling,
+  clearDownloadTimers, clearBacktestTimers,
+  onPresetChange, onBacktestRangeChange, onCustomDateChange,
+  disabledStartDate, disabledEndDate, inferPresetFromRange,
+  setOnBacktestResync, configDirtyDuringBacktest, cleanup: cleanupBacktestJobs,
+} = backtestJobs
+setOnBacktestResync(() => syncConfig())
+/* ══════════════════════════════════════════════════════════════════
+ * 17. 路由离开守卫
+ * ══════════════════════════════════════════════════════════════════ */
+onBeforeRouteLeave(async (to, from) => {
+  if (skipLeaveGuard.value) {
+    skipLeaveGuard.value = false
+    await discardDraftIfNeeded()
+    return true
+  }
+
+  if (downloading.value) {
+    try {
+      await ElMessageBox.confirm(
+        '数据下载正在进行中，离开会丢失进度。确定离开吗？',
+        '提示',
+        { type: 'warning' }
+      )
+    } catch {
+      return false
+    }
+
+    if (downloadJobId.value && botId.value) {
+      try { await cancelDownload(botId.value, downloadJobId.value) } catch {}
+    }
+    clearDownloadTimers()
+    downloading.value = false
+  }
+
+  if (backtesting.value) {
+    try {
+      await ElMessageBox.confirm(
+        '回测正在进行中，离开会丢失进度。确定离开吗？',
+        '提示',
+        { type: 'warning' }
+      )
+    } catch {
+      return false
+    }
+
+    if (configDirtyDuringBacktest.value) {
+      configDirtyDuringBacktest.value = false
+      try { await syncConfig() } catch {}
+    }
+    if (backtestJobId.value && botId.value) {
+      try { await cancelBacktest(botId.value, backtestJobId.value) } catch {}
+    }
+    clearBacktestTimers()
+    backtesting.value = false
+  }
+
+  if (!isEdit.value) {
+    await discardDraftIfNeeded()
+    return true
+  }
+  if (!hasChanges()) {
+    await discardDraftIfNeeded()
+    return true
+  }
+
+  let action = 'confirm'
+  try {
+    await ElMessageBox.confirm(
+      '当前配置有未保存的修改，直接离开将不会生效。\n\n是否保存配置并重启机器人？',
+      '有未保存的修改',
+      {
+        type: 'warning',
+        confirmButtonText: '保存并退出',
+        cancelButtonText: '直接退出',
+        distinguishCancelAndClose: true,
+        closeOnClickModal: false,
+        closeOnPressEscape: true,
+        showClose: true,
+      }
+    )
+  } catch (e) {
+    action = typeof e === 'string' ? e : 'close'
+  }
+
+  if (action === 'cancel') {
+    try { await revertToSnapshot() } catch (e) {
+      logger.warn('[leave] revert failed', e)
+    }
+    await discardDraftIfNeeded()
+    return true
+  }
+
+  if (action === 'close') {
+    return false
+  }
+
+  const success = await saveAndRestart()
+  if (!success) return false
+
+  await discardDraftIfNeeded()
+  return true
+})
+
+/* ══════════════════════════════════════════════════════════════════
+ * 18. 生命周期
+ * ══════════════════════════════════════════════════════════════════ */
+// 切换 bot 时：停止旧 bot 的轮询并清理状态，然后恢复新 bot 的运行中任务
+watch(botId, (newId, oldId) => {
+  if (newId === oldId) return
+  clearDownloadTimers()
+  clearBacktestTimers()
+  downloading.value = false
+  backtesting.value = false
+  downloadJobId.value = null
+  backtestJobId.value = null
+  downloadStage.value = ''
+  downloadPercent.value = 0
+  downloadProgressCurrent.value = 0
+  downloadProgressTotal.value = 0
+  downloadLogText.value = ''
+  downloadLogCursor.value = 0
+  downloadLogsVisible.value = false
+  backtestStage.value = ''
+  backtestPercent.value = 0
+  backtestLogText.value = ''
+  backtestLogCursor.value = 0
+  backtestLogsVisible.value = false
+  backtestError.value = ''
+  backtestErrorStage.value = ''
+  if (newId) restoreActiveJobs()
+})
+
+onMounted(async () => {
+  reloadExchangeAccounts()
+  try { await fetchBots({ force: true }) } catch (e) { /* 占用信息仅用于灰化，后端仍兜底校验 */ }
+  if (!isEdit.value && !isCopy.value) {
+    const account = exchangeAccounts.value.find(item => item.isDefault)
+      || exchangeAccounts.value[0]
+    if (account) {
+      botBaseInfo.value.exchangeAccountId = account.id
+    }
+  }
+  await loadPairs()
+  await loadBotDetail() // 这里面会赋值 capital
+
+  await loadLiveBalance() // 这里会判断：如果是编辑已保存的，会直接 return，不覆盖
+
+  loaded.value = true
+  inferPresetFromRange()
+
+  // ★ 核心修复 3：等一切准备就绪了，再打开 watch 的触发开关
+  isInitialLoaded.value = true
+
+  // 页面加载完成后恢复运行中的下载/回测任务（刷新页面不丢失）
+  restoreActiveJobs()
+})
+
+onUnmounted(() => {
+  clearBacktestTimers()
+  clearDownloadTimers()
+})
+</script>
+
+<style scoped>
+/* ══════════════════════════════════════════════════════════════════
+ * 页面骨架
+ * ══════════════════════════════════════════════════════════════════ */
+.bot-config-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.config-header {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.config-title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 600;
+  color: var(--text-main);
+  flex: 1;
+}
+
+.config-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.config-left {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.config-right {
+  min-width: 0;
+  position: sticky;
+  top: 16px;
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * 卡片通用
+ * ══════════════════════════════════════════════════════════════════ */
+.unified-card,
+.strategy-card,
+.backtest-card {
+  border-radius: 12px;
+}
+
+.unified-card :deep(.el-card__header),
+.strategy-card :deep(.el-card__header),
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.unified-card :deep(.el-card__body) {
+  padding: 0;
+}
+
+.strategy-card :deep(.el-card__body) {
+  padding: 12px;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+}
+
+.card-head__title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.base-single {
+  display: block;
+}
+
+.config-section {
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+.config-section:last-child {
+  border-bottom: none;
+}
+
+.section-label {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--el-color-primary);
+  margin-bottom: 10px;
+  padding-left: 8px;
+  border-left: 3px solid var(--el-color-primary);
+  display: inline-flex;
+  align-items: center;
+}
+
+/* 提示图标：金额模式 / 机器人风控 复用 */
+.section-label__info {
+  margin-left: 4px;
+  color: var(--el-color-info);
+  cursor: help;
+  font-size: 13px;
+  vertical-align: middle;
+  transition: color 0.2s;
+}
+
+.section-label__info:hover {
+  color: var(--el-color-primary);
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * 字段列表
+ * ══════════════════════════════════════════════════════════════════ */
+.field-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.field-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px dashed var(--el-border-color-lighter);
+  min-height: 38px;
+}
+.field-row:last-child {
+  border-bottom: none;
+}
+
+.field-row--switch {
+  align-items: center;
+  padding: 10px 0;
+}
+
+.field-row--sub {
+  background: var(--el-fill-color-extra-light);
+  padding: 10px 12px;
+  border-radius: 6px;
+  margin-bottom: 6px;
+}
+
+.field-label {
+  flex: 0 0 120px;
+  font-size: 14px;
+  color: var(--el-text-color-regular);
+  line-height: 1.4;
+}
+
+.field-label > span {
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+}
+
+.field-hint {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--el-text-color-secondary);
+  font-weight: normal;
+  line-height: 1.4;
+}
+
+.field-value {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.field-value--right {
+  flex-direction: row;
+  justify-content: flex-end;
+  align-items: center;
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * 内联分组
+ * ══════════════════════════════════════════════════════════════════ */
+.inline-group {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  flex-wrap: wrap;
+}
+
+.inline-group--inputs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  width: 100%;
+  align-items: start;
+}
+
+.inline-group--triple {
+  display: flex;
+  align-items: flex-start;
+  gap: 24px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.inline-group--risk {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.inline-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.inline-field--compact {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.inline-field__label {
+  font-size: 13px;
+  color: var(--el-text-color-secondary);
+  white-space: nowrap;
+}
+
+.inline-field__hint {
+  font-size: 12px;
+  color: var(--el-text-color-placeholder);
+  line-height: 1.3;
+  margin-top: 2px;
+  display: block;
+}
+
+.inline-check {
+  margin-left: 4px;
+}
+
+.form-item-hint {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  line-height: 1.4;
+  margin-top: 4px;
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * 基础配置卡片：Element Plus 组件字号放大
+ * ══════════════════════════════════════════════════════════════════ */
+.unified-card :deep(.el-input__inner),
+.unified-card :deep(.el-select__placeholder),
+.unified-card :deep(.el-radio-button__inner),
+.unified-card :deep(.el-input-number__decrease),
+.unified-card :deep(.el-input-number__increase),
+.unified-card :deep(.el-text) {
+  font-size: 14px;
+}
+
+.unified-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+}
+
+.unified-card :deep(.el-input-number .el-input__inner) {
+  font-size: 14px;
+}
+
+.unified-card :deep(.el-input__wrapper),
+.unified-card :deep(.el-select__wrapper),
+.unified-card :deep(.el-input-number .el-input__wrapper) {
+  min-height: 34px;
+}
+
+.unified-card :deep(.el-input-number .el-input__inner) {
+  height: 34px;
+  line-height: 34px;
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * 策略配置卡片
+ * ══════════════════════════════════════════════════════════════════ */
+.strategy-card .card-head__title {
+  font-size: 16px;
+}
+
+.strategy-card :deep(.compact-form .el-form-item__label) {
+  font-size: 14px;
+  line-height: 32px;
+}
+
+.strategy-card :deep(.compact-form .el-input__inner),
+.strategy-card :deep(.compact-form .el-select__placeholder) {
+  font-size: 14px;
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * 回测卡片
+ * ══════════════════════════════════════════════════════════════════ */
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.bt-metric__info {
+  color: var(--el-text-color-placeholder);
+  cursor: help;
+  font-size: 13px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.bt-header {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  width: 100%;
+  padding: 0;
+}
+
+.bt-header__title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-main);
+  align-self: flex-start;
+  line-height: 1.2;
+  margin: 0;
+}
+
+.bt-date-picker {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.bt-date-picker :deep(.el-radio-group) {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+}
+
+.bt-date-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.bt-date-single {
+  width: 152px;
+  flex: none;
+}
+
+.bt-date-single :deep(.el-input__wrapper) {
+  padding: 0 8px;
+  height: 30px;
+}
+
+.bt-date-single :deep(.el-input__inner) {
+  font-size: 13px;
+  color: var(--el-text-color-primary);
+}
+
+.bt-range-sep {
+  flex: none;
+  font-size: 13px;
+  color: var(--el-text-color-secondary);
+}
+
+.bt-range-display {
+  font-size: 13px;
+  color: var(--el-text-color-secondary);
+  font-variant-numeric: tabular-nums;
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.bt-range-display__label {
+  color: var(--el-text-color-placeholder);
+}
+
+.bt-range-display__value {
+  color: var(--el-text-color-primary);
+  font-weight: 500;
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * 回测进度视图
+ * ══════════════════════════════════════════════════════════════════ */
+.bt-progress {
+  width: 100%;
+  padding: 32px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.bt-progress__pct {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+.bt-progress__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--el-text-color-regular);
+}
+.bt-progress__stage {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.bt-progress__elapsed {
+  font-variant-numeric: tabular-nums;
+  color: var(--el-text-color-secondary);
+}
+.bt-progress__count {
+  color: var(--el-text-color-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.bt-progress__tip {
+  font-size: 14px;
+  color: var(--el-text-color-secondary);
+  background: var(--el-fill-color-light);
+  padding: 6px 10px;
+  border-radius: 6px;
+  line-height: 1.5;
+}
+.bt-progress__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.bt-log-view {
+  max-height: 260px;
+  margin: 0;
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--el-border-color);
+  border-radius: 6px;
+  background: var(--el-fill-color-lighter);
+  color: var(--el-text-color-primary);
+  font: 12px/1.5 Consolas, Monaco, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.bt-failure-alert {
+  margin-bottom: 4px;
+}
+.bt-failure__stage {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.bt-failure__text {
+  max-height: 180px;
+  margin: 0 0 6px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: 4px;
+  background: var(--el-fill-color-lighter);
+  color: var(--el-text-color-primary);
+  font: 12px/1.5 Consolas, Monaco, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * 回测结果
+ * ══════════════════════════════════════════════════════════════════ */
+.backtest-result {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 4px;
+}
+
+.bt-result-actions {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+}
+.bt-result-actions__info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.bt-result-actions__title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+.bt-result-actions__range {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  background: var(--el-fill-color-light);
+  padding: 3px 8px;
+  border-radius: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.bt-report-button {
+  flex-shrink: 0;
+}
+.bt-result-footer {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 4px;
+  border-top: 1px dashed var(--el-border-color-lighter);
+}
+.bt-result-footer .el-button {
+  margin-top: 8px;
+}
+
+.bt-range-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--el-text-color-secondary);
+  background: var(--el-fill-color-light);
+  padding: 8px 12px;
+  border-radius: 6px;
+}
+
+/* 原先的网格是 3 列，现在增加了两个指标（11个），改为 4 列更紧凑好看 */
+.bt-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+/* 针对小屏幕响应式调整为 3 列或 2 列 */
+@media (max-width: 1400px) {
+  .bt-summary {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 992px) {
+  .bt-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.bt-metric {
+  background: var(--el-fill-color-extra-light);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.bt-metric__label {
+  font-size: 14px;
+  color: var(--el-text-color-secondary);
+  margin-bottom: 4px;
+}
+.bt-metric__value {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+.bt-metric__value.is-profit {
+  color: var(--el-color-success);
+}
+.bt-metric__value.is-loss {
+  color: var(--el-color-danger);
+}
+.bt-metric__value--neutral {
+  color: var(--el-color-warning);
+}
+.bt-metric__sub {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  margin-top: 2px;
+}
+
+.bt-chart {
+  background: var(--el-fill-color-extra-light);
+  border-radius: 8px;
+  padding: 12px;
+}
+.bt-chart__title {
+  font-size: 14px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.bt-chart__svg {
+  width: 100%;
+  height: 160px;
+}
+
+.bt-table {
+  width: 100%;
+}
+.bt-table .is-profit {
+  color: var(--el-color-success);
+}
+.bt-table .is-loss {
+  color: var(--el-color-danger);
+}
+
+.bt-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.bt-section__title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+
+/* 对冲双腿回测 */
+.bt-hedge__alert {
+  --el-alert-bg-color: var(--el-color-primary-light-9);
+}
+.bt-hedge__desc {
+  font-size: 12px;
+  line-height: 1.5;
+  margin-top: 2px;
+}
+.bt-hedge__meta {
+  display: flex;
+  gap: 16px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  margin-top: 4px;
+}
+.bt-hedge__legs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.bt-hedge__leg {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  border: 1px solid var(--el-border-color);
+  border-radius: 6px;
+  font-size: 12px;
+}
+.bt-hedge__leg-name {
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+.bt-hedge__replay {
+  margin-top: 10px;
+  border-top: 1px dashed var(--el-border-color);
+  padding-top: 8px;
+}
+.bt-hedge__replay-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+  margin-bottom: 6px;
+}
+.bt-hedge__replay-target {
+  font-weight: 400;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.bt-hedge__replay-empty {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.bt-hedge__leg-state {
+  margin-left: 6px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.bt-hedge__replay-note {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--el-text-color-secondary);
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * 底部保存栏
+ * ══════════════════════════════════════════════════════════════════ */
+.save-footer {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  justify-content: flex-end;
+  gap: 12px;
+  padding: 16px 24px;
+  margin-top: 8px;
+  background: var(--el-bg-color);
+  border-top: 1px solid var(--el-border-color);
+  z-index: 10;
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * 响应式
+ * ══════════════════════════════════════════════════════════════════ */
+@media (max-width: 1200px) {
+  .config-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .config-right {
+    position: static;
+  }
+  .backtest-card {
+    min-height: 400px;
+  }
+  .inline-group--triple {
+    gap: 16px;
+  }
+}
+
+.text-warning {
+  color: var(--el-color-warning);
+  font-weight: 500;
+}
+</style>
